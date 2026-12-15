@@ -131,29 +131,32 @@ void showIp() {
 }
 
 // ===== 界面布局（128x64）=====
-//  y=0..11  日期 2026-12-15 + 星期 MON + WiFi 图标
-//  y=12..27 大字时间 HH:MM:SS（字号 2）
-//  y=30..45 中文格言（16x16 点阵，最多 8 字）
-//  y=52..59 秒进度条
+//  y=0..15  星期「周一」(16x16 汉字) + 日期 2026-12-15 + WiFi 图标
+//  y=16..31 大字时间 HH:MM:SS（字号 2）
+//  y=34..49 中文格言（16x16 点阵，最多 8 字）
+//  y=54..61 秒进度条
 #define CLOCK_X   16      // (128 - 8字*12px) / 2
-#define CLOCK_Y   12
+#define CLOCK_Y   16
 #define CHAR_W    12      // 字号 2：6px 字宽 × 2
 #define CLOCK_LEN 8
 
 #define DATE_X    1
-#define DATE_Y    1
+#define DATE_Y    4       // 在 16px 高的一行里垂直居中
 #define WK_X      68
+#define WK_Y      0
 #define ICON_X    110
 #define ICON_Y    0
-#define MAXIM_Y   30      // 中文格言基线
+#define MAXIM_Y   34      // 中文格言顶线
 #define MAXIM_PX  16      // 每个汉字 16x16
-#define BAR_Y     52
+#define BAR_Y     54
 #define BAR_H     8
 
 // 格言多久换一句
 #define MAXIM_PERIOD_MS (5UL * 60UL * 1000UL)
 
 // ===== 中文格言状态（字模在 cn_font16.h）=====
+const char *const WEEKDAY_CN[7] = {"周日", "周一", "周二", "周三", "周四", "周五", "周六"};
+
 uint8_t  maximIdx    = 0;
 bool     maximDirty  = true;
 uint32_t lastMaximMs = 0;
@@ -161,7 +164,7 @@ uint32_t lastMaximMs = 0;
 // ===== 差异重绘缓存：每个元素只在内容变化时才动 =====
 char lastChars[CLOCK_LEN + 1] = {0};
 char lastDate[11]             = {0};
-char lastWk[4]                = {0};
+char lastWk[8]                = {0};   // 汉字 UTF-8，一个字 3 字节，留够
 int  lastBarW                 = -1;
 int8_t lastWifi               = -1;   // -1 未画过, 0 断开, 1 已连
 
@@ -195,25 +198,31 @@ const uint16_t *findGlyph(uint16_t cp) {
   return nullptr;          // 字库没有这个字，跳过不画
 }
 
-// 居中显示一句中文，最多 8 个字
-void drawCnLine(const char *utf8, int y, uint16_t color) {
-  uint16_t cps[8];
-  uint8_t  n = 0;
+// 一句中文占多少像素（每个字 16px）
+int cnLen(const char *utf8) {
+  int n = 0;
   const char *p = utf8;
-  while (*p && n < 8) cps[n++] = utf8Next(&p);
-  if (!n) return;
+  while (*p && n < 16) { utf8Next(&p); n++; }
+  return n * MAXIM_PX;
+}
 
-  int x0 = (PANEL_W - n * MAXIM_PX) / 2;
-  for (uint8_t i = 0; i < n; i++) {
-    const uint16_t *g = findGlyph(cps[i]);
-    if (!g) continue;
-    for (uint8_t r = 0; r < 16; r++) {
-      uint16_t bits = g[r];
-      if (!bits) continue;
-      for (uint8_t c = 0; c < 16; c++) {
-        if (bits & (0x8000 >> c)) dma->drawPixel(x0 + i * MAXIM_PX + c, y + r, color);
+// 在指定左上角画一句中文，最多 8 个字
+void drawCnAt(const char *utf8, int x0, int y, uint16_t color) {
+  const char *p = utf8;
+  int i = 0;
+  while (*p && i < 8) {
+    uint16_t cp = utf8Next(&p);
+    const uint16_t *g = findGlyph(cp);
+    if (g) {
+      for (uint8_t r = 0; r < 16; r++) {
+        uint16_t bits = g[r];
+        if (!bits) continue;
+        for (uint8_t c = 0; c < 16; c++) {
+          if (bits & (0x8000 >> c)) dma->drawPixel(x0 + i * MAXIM_PX + c, y + r, color);
+        }
       }
     }
+    i++;                       // 缺字也占一格，句子里不会错位
   }
 }
 
@@ -230,7 +239,8 @@ void drawMaxim() {
   if (!maximDirty) return;
   maximDirty = false;
   dma->fillRect(0, MAXIM_Y, PANEL_W, 16, dma->color565(0, 0, 0));   // 先清掉上一句
-  drawCnLine(CN_MAXIMS[maximIdx], MAXIM_Y, dma->color565(255, 255, 255));
+  const char *s = CN_MAXIMS[maximIdx];
+  drawCnAt(s, (PANEL_W - cnLen(s)) / 2, MAXIM_Y, dma->color565(255, 255, 255));
 }
 
 // WiFi 图标：中间一个点 + 三段弧，16x12；只在连接状态变化时重画
@@ -256,26 +266,22 @@ void drawWifiIcon(int x, int y, bool on) {
 
 void drawDateLine(struct tm &t) {
   char dbuf[11];
-  char wbuf[5];
   strftime(dbuf, sizeof(dbuf), "%Y-%m-%d", &t);
-  strftime(wbuf, sizeof(wbuf), "%a", &t);         // Mon / Tue ...
-  for (uint8_t i = 0; wbuf[i]; i++) {             // 转大写
-    if (wbuf[i] >= 'a' && wbuf[i] <= 'z') wbuf[i] -= 32;
-  }
 
   dma->setTextSize(1);
   dma->setTextColor(dma->color565(120, 200, 255), dma->color565(0, 0, 0));
-
   if (strcmp(dbuf, lastDate) != 0) {              // 只在跨天时重画
     dma->setCursor(DATE_X, DATE_Y);
     dma->print(dbuf);
     strcpy(lastDate, dbuf);
   }
-  if (strcmp(wbuf, lastWk) != 0) {
-    dma->setTextColor(dma->color565(255, 180, 0), dma->color565(0, 0, 0));
-    dma->setCursor(WK_X, DATE_Y);
-    dma->print(wbuf);
-    strcpy(lastWk, wbuf);
+
+  // 星期用汉字（周一～周日），16x16 点阵，也是跨天才重画
+  const char *wk = WEEKDAY_CN[t.tm_wday % 7];
+  if (strcmp(wk, lastWk) != 0) {
+    dma->fillRect(WK_X, WK_Y, 2 * MAXIM_PX, 16, dma->color565(0, 0, 0));
+    drawCnAt(wk, WK_X, WK_Y, dma->color565(255, 180, 0));
+    strcpy(lastWk, wk);
   }
 }
 
