@@ -5,31 +5,45 @@
 ## 显示效果
 
 ```
-2026-12-15   周一      ((•))
-        12:34:56
+2026年12月15日 周一
+12:34:56        ((•))
+    农历冬月初七
       天道酬勤
-████████████░░░░░░░░░░░░░░░░░░░
 ```
 
 | 元素 | 位置 | 说明 |
 |---|---|---|
-| 日期 `2026-12-15` | x=1, y=4 | 浅蓝，跨天重画 |
-| 星期 `周一` | x=68, y=0 | 16×16 汉字，橙色，跨天重画 |
-| WiFi 图标 | x=110, y=0 | 连上才显示，代码绘制 16×12 |
-| 时间 `HH:MM:SS` | x=16, y=16 | 绿色，字号 2 |
-| 中文格言 | y=34，16×16 点阵 | 白字居中，最多 8 字（128px） |
-| 秒进度条 | y=54，高 8 | 每秒增长一格 |
+| 公历 `2026年12月15日` | x=0, y=0~15 | 数字 8px、`年月日` 走 16×16 汉字，浅蓝，跨天重画 |
+| 星期 `周一` | x=96, y=0 | 16×16 汉字，橙色，跨天重画 |
+| 时间 `HH:MM:SS` | x=0, y=16 | 绿色，字号 2（96px 宽） |
+| WiFi 图标 | x=112, y=18 | 连上才显示，代码绘制 16×12 |
+| 农历 `农历冬月初七` | y=32，居中 | 16×16 汉字，浅灰，一天重画一次 |
+| 中文格言 | y=48，16×16 点阵 | 白字居中，最多 8 字（128px） |
 
-## 中文格言
+四行各 16px，正好占满 64px。原来的秒进度条为给农历腾位置已去掉（时间本身带秒）。
+
+## 中文与农历
 
 - 字库是 **16×16 二值点阵**（GNU Unifont 渲染，本身就是 16×16 设计，比 12×12 清楚得多）
-- 当前 71 个字（含 周一～周日）、16 句格言，占 Flash 约 **2.4 KB**，不占 RAM
+- 当前 85 个字（含 周一～周日、年月日、农历月名）、16 句格言，占 Flash 约 **2.8 KB**，不占 RAM
 - 上电随机一句，之后每 **5 分钟**自动换；手机打开配置页点「换一句格言」也能立刻换
 - 星期用汉字「周一～周日」，同样走这套 16×16 字库
 - 加词只改 `tools/maxims.txt`（一行一句，最多 8 字）；界面要单独显示、格言里没有的字，加到 `tools/extra_chars.txt`，然后跑：
 
 ```bash
 python3 tools/gen_cn_font.py     # 重新生成 arduino/pixel_clock/cn_font16.h
+```
+
+## 农历怎么做
+
+- 屏上不做天文计算，`tools/gen_lunar_table.py` 预生成 **2023–2045 共 23 年**的小表（`arduino/pixel_clock/lunar_table.h`，**115 字节 Flash**）：每年正月初一的公历日期、闰几月、各月 29/30 天
+- 运行期只算「今天距正月初一多少天」再查表，零点几微秒，不占 RAM
+- 闰月显示成 `农历闰六月`；表外年份显示 `农历表外`
+- 全表 8000 天已跟 Python `lunardate` 逐日比对，0 处不一致
+- 换年份范围就改 `tools/gen_lunar_table.py` 顶部 `YEAR_FROM / YEAR_TO`，然后重新生成
+
+```bash
+pip install lunardate && python3 tools/gen_lunar_table.py
 ```
 
 ## 关键设计
@@ -82,12 +96,14 @@ python3 tools/gen_cn_font.py     # 重新生成 arduino/pixel_clock/cn_font16.h
 
 | 文件 | 用途 |
 |---|---|
-| `arduino/pixel_clock/pixel_clock.ino` | 主程序：时钟 + 配网 + 日期/星期/WiFi 图标 + 中文格言 |
+| `arduino/pixel_clock/pixel_clock.ino` | 主程序：时钟 + 配网 + 公历/农历/星期/WiFi 图标 + 中文格言 |
 | `arduino/pixel_clock/cn_font16.h` | 自动生成的中文字模 + 格言表（别手改） |
+| `arduino/pixel_clock/lunar_table.h` | 自动生成的农历表（23 年，115 字节） |
 | `arduino/hub75_test/hub75_test.ino` | 点屏自检，不连 WiFi，串口打印 `begin()` 与 free heap |
 | `tools/maxims.txt` | 格言词库，一行一句 |
-| `tools/extra_chars.txt` | 额外字库（周一～周日这类界面专用字） |
+| `tools/extra_chars.txt` | 额外字库（周一～周日、年月日、农历月名等界面专用字） |
 | `tools/gen_cn_font.py` | 词库 → 16×16 点阵头文件 |
+| `tools/gen_lunar_table.py` | 农历表生成器（需 lunardate） |
 | `TROUBLESHOOTING.md` | 黑屏 / 闪屏排查清单 |
 
 ## 使用

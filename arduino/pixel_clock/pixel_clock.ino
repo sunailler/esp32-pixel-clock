@@ -14,7 +14,7 @@
  *   1. Adafruit GFX Library（会连带装 Adafruit BusIO）
  *   2. ESP32 HUB75 LED MATRIX PANEL DMA Display（作者 mrcodetastic）
  *
- * 功能：NTP 校时 + 点阵 HH:MM:SS + Web 配网/调亮度，无 OTA、无 GIF
+ * 功能：NTP 校时 + 点阵 HH:MM:SS + 公历(年月日)/农历/星期/格言 + Web 配网/调亮度，无 OTA、无 GIF
  */
 
 #include <WiFi.h>
@@ -23,6 +23,7 @@
 #include <time.h>
 #include <ESP32-HUB75-MatrixPanel-I2S-DMA.h>
 #include "cn_font16.h"      // 16x16 中文字模 + 格言表，由 tools/gen_cn_font.py 生成
+#include "lunar_table.h"    // 农历小表（2023-2045，115 字节），由 tools/gen_lunar_table.py 生成
 
 // ===================== 屏参 =====================
 #define PANEL_W   128     // P2.5 128x64：1/32 扫描
@@ -130,26 +131,24 @@ void showIp() {
   dma->print(WiFi.localIP().toString());
 }
 
-// ===== 界面布局（128x64）=====
-//  y=0..15  星期「周一」(16x16 汉字) + 日期 2026-12-15 + WiFi 图标
-//  y=16..31 大字时间 HH:MM:SS（字号 2）
-//  y=34..49 中文格言（16x16 点阵，最多 8 字）
-//  y=54..61 秒进度条
-#define CLOCK_X   16      // (128 - 8字*12px) / 2
+// ===== 界面布局（128x64，四行 16px 正好占满）=====
+//  y=0..15   公历「2026年12月15日」+ 星期「周一」
+//  y=16..31  大字时间 HH:MM:SS（字号 2）+ WiFi 图标
+//  y=32..47  农历「农历冬月初七」
+//  y=48..63  中文格言（16x16 点阵，最多 8 字）
+#define CLOCK_X   0
 #define CLOCK_Y   16
 #define CHAR_W    12      // 字号 2：6px 字宽 × 2
 #define CLOCK_LEN 8
 
-#define DATE_X    1
-#define DATE_Y    4       // 在 16px 高的一行里垂直居中
-#define WK_X      68
+#define DATE_Y    4       // 8px 数字在 16px 行里垂直居中
+#define WK_X      96
 #define WK_Y      0
-#define ICON_X    110
-#define ICON_Y    0
-#define MAXIM_Y   34      // 中文格言顶线
+#define ICON_X    112
+#define ICON_Y    18
+#define LUNAR_Y   32
+#define MAXIM_Y   48      // 中文格言顶线
 #define MAXIM_PX  16      // 每个汉字 16x16
-#define BAR_Y     54
-#define BAR_H     8
 
 // 格言多久换一句
 #define MAXIM_PERIOD_MS (5UL * 60UL * 1000UL)
@@ -163,16 +162,16 @@ uint32_t lastMaximMs = 0;
 
 // ===== 差异重绘缓存：每个元素只在内容变化时才动 =====
 char lastChars[CLOCK_LEN + 1] = {0};
-char lastDate[11]             = {0};
+char lastDate[12]             = {0};   // 年月日有效性用 20261215 判
 char lastWk[8]                = {0};   // 汉字 UTF-8，一个字 3 字节，留够
-int  lastBarW                 = -1;
+char lastLunar[48]            = {0};   // 农历那一行（农历一天只变一次）
 int8_t lastWifi               = -1;   // -1 未画过, 0 断开, 1 已连
 
 void resetClockCache() {
   memset(lastChars, 0, sizeof(lastChars));
   memset(lastDate, 0, sizeof(lastDate));
   memset(lastWk, 0, sizeof(lastWk));
-  lastBarW  = -1;
+  memset(lastLunar, 0, sizeof(lastLunar));
   lastWifi  = -1;
   maximDirty = true;      // 格言区也重画
 }
@@ -264,41 +263,101 @@ void drawWifiIcon(int x, int y, bool on) {
   }
 }
 
-void drawDateLine(struct tm &t) {
-  char dbuf[11];
-  strftime(dbuf, sizeof(dbuf), "%Y-%m-%d", &t);
+// ===== 公历 -> 农历（查 lunar_table.h 的小表；表外年份返回 false）=====
+bool isLeapYearInt(int y) { return (y % 4 == 0 && y % 100 != 0) || y % 400 == 0; }
 
-  dma->setTextSize(1);
-  dma->setTextColor(dma->color565(120, 200, 255), dma->color565(0, 0, 0));
-  if (strcmp(dbuf, lastDate) != 0) {              // 只在跨天时重画
-    dma->setCursor(DATE_X, DATE_Y);
-    dma->print(dbuf);
-    strcpy(lastDate, dbuf);
+// 相对 2024-01-01 的天数
+int32_t daysFrom2024(int y, int m, int d) {
+  static const uint16_t cum[12] = {0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334};
+  int32_t n = d - 1 + cum[m - 1];
+  if (m > 2 && isLeapYearInt(y)) n++;
+  for (int yy = 2024; yy < y; yy++) n += isLeapYearInt(yy) ? 366 : 365;
+  return n;
+}
+
+bool solarToLunar(const struct tm &t, uint8_t &lmonth, uint8_t &lday, bool &isleap) {
+  int year = t.tm_year + 1900;
+  int idx  = year - LUNAR_FIRST;
+  if (idx < 0 || idx >= LUNAR_COUNT) return false;
+
+  int32_t today = daysFrom2024(year, t.tm_mon + 1, t.tm_mday);
+  int32_t days  = today - LUNAR[idx].startDay;
+  if (days < 0) {                        // 还没到春节，算上一年的腊月
+    if (--idx < 0) return false;
+    days = today - LUNAR[idx].startDay;
   }
 
-  // 星期用汉字（周一～周日），16x16 点阵，也是跨天才重画
+  uint8_t  leapM = LUNAR[idx].leapMonth;
+  uint16_t mask  = LUNAR[idx].longMask;
+  uint8_t  m     = 1;                    // 当前月号
+  bool     curLp = false;                // 当前这一槽是不是闰月
+
+  for (uint8_t slot = 0; slot < 13; slot++) {
+    if (!curLp && m > 12) break;
+    uint8_t len = (mask & (1 << slot)) ? 30 : 29;
+    if (days < len) {                    // 落在本月
+      lmonth = m;
+      lday   = (uint8_t)days + 1;
+      isleap = curLp;
+      return true;
+    }
+    days -= len;
+    if (curLp)              { curLp = false; m++; }        // 闰月之后月份 +1
+    else if (leapM && m == leapM) { curLp = true; }        // 同月号的闰月插在后面
+    else                    { m++; }
+  }
+  return false;
+}
+
+// 农历那一行：「农历冬月初七」/「农历闰六月十五」，一天只重画一次
+void drawLunarLine(const struct tm &t) {
+  uint8_t lm = 0, ld = 0;
+  bool leap = false;
+  char buf[48];
+
+  if (solarToLunar(t, lm, ld, leap)) {
+    snprintf(buf, sizeof(buf), "农历%s%s%s", leap ? "闰" : "",
+             LUNAR_MONTH[lm - 1], LUNAR_DAY[ld - 1]);
+  } else {
+    snprintf(buf, sizeof(buf), "农历表外");
+  }
+
+  if (strcmp(buf, lastLunar) == 0) return;
+  dma->fillRect(0, LUNAR_Y, PANEL_W, 16, dma->color565(0, 0, 0));
+  drawCnAt(buf, (PANEL_W - cnLen(buf)) / 2, LUNAR_Y, dma->color565(200, 200, 200));
+  strcpy(lastLunar, buf);
+}
+
+void drawDateLine(const struct tm &t) {
+  char y4[5], m2[3], d2[3], key[12];
+  snprintf(y4, sizeof(y4), "%04d", t.tm_year + 1900);
+  snprintf(m2, sizeof(m2), "%02d", t.tm_mon + 1);
+  snprintf(d2, sizeof(d2), "%02d", t.tm_mday);
+  snprintf(key, sizeof(key), "%s%s%s", y4, m2, d2);
+
+  uint16_t cc = dma->color565(120, 200, 255);
+  uint16_t bg = dma->color565(0, 0, 0);
+
+  if (strcmp(key, lastDate) != 0) {            // 只在跨天时重画
+    dma->fillRect(0, 0, 96, 16, bg);
+    dma->setTextSize(1);
+    dma->setTextColor(cc, bg);
+    dma->setCursor(0, DATE_Y);  dma->print(y4);      // 2026  0..23
+    drawCnAt("年", 24, 0, cc);                       // 年    24..39
+    dma->setCursor(40, DATE_Y); dma->print(m2);      // 12    40..51
+    drawCnAt("月", 52, 0, cc);                       // 月    52..67
+    dma->setCursor(68, DATE_Y); dma->print(d2);      // 15    68..79
+    drawCnAt("日", 80, 0, cc);                       // 日    80..95
+    strcpy(lastDate, key);
+  }
+
+  // 星期：16x16 汉字（周一～周日），也是跨天才重画
   const char *wk = WEEKDAY_CN[t.tm_wday % 7];
   if (strcmp(wk, lastWk) != 0) {
-    dma->fillRect(WK_X, WK_Y, 2 * MAXIM_PX, 16, dma->color565(0, 0, 0));
+    dma->fillRect(WK_X, WK_Y, 2 * MAXIM_PX, 16, bg);
     drawCnAt(wk, WK_X, WK_Y, dma->color565(255, 180, 0));
     strcpy(lastWk, wk);
   }
-}
-
-void drawSecondsBar(struct tm &t) {
-  int w = t.tm_sec * 2 + 2;                       // 0..60 秒 -> 2..122 像素
-  if (w == lastBarW) return;
-
-  uint16_t on  = dma->color565(0, 150, 60);
-  uint16_t off = dma->color565(0, 0, 0);
-
-  if (lastBarW < 0) {                             // 首次整条铺底
-    dma->fillRect(0, BAR_Y, 128, BAR_H, on);
-    lastBarW = 128;
-  }
-  if (w > lastBarW) dma->fillRect(lastBarW, BAR_Y, w - lastBarW, BAR_H, on);
-  else              dma->fillRect(w, BAR_Y, lastBarW - w, BAR_H, off);
-  lastBarW = w;
 }
 
 void drawClock() {
@@ -318,11 +377,11 @@ void drawClock() {
     lastChars[i] = buf[i];
   }
 
-  // 2. 日期 + 星期（跨天才重画）
+  // 2. 公历年月日 + 星期（跨天才重画）
   drawDateLine(t);
 
-  // 3. 秒进度条（每次只改差值那几列）
-  drawSecondsBar(t);
+  // 3. 农历（一天只变一次）
+  drawLunarLine(t);
 
   // 4. WiFi 图标（状态变化才重画）
   drawWifiIcon(ICON_X, ICON_Y, WiFi.status() == WL_CONNECTED);
