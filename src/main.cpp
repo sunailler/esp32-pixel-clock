@@ -1,12 +1,6 @@
 /**
  * 像素时钟 - ESP32-D0WD-V3 (4MB Flash, 无 PSRAM)
  * 精简版：无 OTA / 无 GIF 动图 / 内置 WebServer / 系统 configTime
- *
- * 功能：
- *   1. WiFi STA 连接 + NVS 记忆
- *   2. 无配置或连不上 -> AP 配网 (PixelClock-Setup)
- *   3. Web 页面配置 SSID / 密码 / 亮度
- *   4. NTP 校时，HUB75 点阵显示 HH:MM:SS
  */
 
 #include <Arduino.h>
@@ -27,8 +21,9 @@
 #define NTP1 "ntp.aliyun.com"
 #define NTP2 "ntp.tencent.com"
 
-// ===================== HUB75 引脚（均为安全 GPIO）=====================
-// 禁用：GPIO6-11(Flash) / GPIO12,15(strapping) / GPIO34-39(仅输入)
+// ===================== HUB75 引脚（按本板可用引脚分配）=====================
+// 本板无 GPIO16/17；空闲脚只有 2 / 5 / 12 / 14 / 15 / 34 / 35
+// 禁用：GPIO6-11(Flash) / GPIO34,35(仅输入不能做输出) / GPIO12,15(strapping，尽量不用)
 #define P_R1  25
 #define P_G1  26
 #define P_B1  27
@@ -40,8 +35,8 @@
 #define P_C   21
 #define P_D   19
 #define P_E   18
-#define P_CLK 16
-#define P_LAT 17
+#define P_CLK 14
+#define P_LAT 5
 #define P_OE  4
 
 Preferences prefs;
@@ -51,7 +46,6 @@ MatrixPanel_I2S_DMA *dma = nullptr;
 String ssid, pass;
 uint8_t brightness = 60;
 
-// ===================== 配置读写 =====================
 void loadCfg() {
   prefs.begin("cfg", true);
   ssid = prefs.getString("ssid", "");
@@ -68,7 +62,6 @@ void saveCfg(const String &s, const String &p, uint8_t b) {
   prefs.end();
 }
 
-// ===================== 显示 =====================
 void showNoWifi() {
   dma->clearScreen();
   dma->setTextColor(dma->color565(255, 0, 0));
@@ -98,8 +91,10 @@ void setupHUB75() {
   cfg.gpio.a   = P_A;   cfg.gpio.b   = P_B;   cfg.gpio.c   = P_C;
   cfg.gpio.d   = P_D;   cfg.gpio.e   = P_E;
   cfg.gpio.clk = P_CLK; cfg.gpio.lat = P_LAT; cfg.gpio.oe  = P_OE;
-  cfg.double_buffer  = true;
+  cfg.double_buff    = true;
   cfg.latch_blanking = 2;
+  // 屏上驱动芯片不是通用移位寄存器时按需取消注释（P2.5/P3 常见 FM6126A / ICN2038S）
+  // cfg.driver = HUB75_I2S_CFG::FM6126A;
 
   dma = new MatrixPanel_I2S_DMA(cfg);
   dma->begin();
@@ -107,7 +102,6 @@ void setupHUB75() {
   dma->clearScreen();
 }
 
-// ===================== Web =====================
 void handleRoot() {
   String h;
   h.reserve(1200);
@@ -153,7 +147,6 @@ void setupWeb() {
   server.begin();
 }
 
-// ===================== WiFi =====================
 bool wifiConnect(uint8_t tries) {
   if (!ssid.length()) return false;
   WiFi.mode(WIFI_STA);
@@ -164,7 +157,6 @@ bool wifiConnect(uint8_t tries) {
   return WiFi.status() == WL_CONNECTED;
 }
 
-// ===================== 入口 =====================
 void setup() {
   Serial.begin(115200);
   LittleFS.begin(true);
@@ -189,8 +181,8 @@ void setup() {
 void loop() {
   server.handleClient();
 
-  static uint8_t  lastSec    = 255;
-  static uint32_t lastRetry  = 0;
+  static uint8_t  lastSec   = 255;
+  static uint32_t lastRetry = 0;
 
   if (WiFi.status() == WL_CONNECTED) {
     time_t now = time(nullptr);
