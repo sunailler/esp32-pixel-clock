@@ -134,7 +134,7 @@ void showIp() {
 
 // ===== 界面布局（128x64，四行 16px 正好占满）=====
 //  y=0..15   公历「2026年12月15日」+ 星期「周一」
-//  y=16..31  大字时间 HH:MM:SS（字号 2，水平居中）+ WiFi 图标
+//  y=16..31  大字时间 HH:MM:SS（字号 2，整行水平居中）
 //  y=32..47  左侧农历「冬月初七」+ 右侧天气「晴 6°」
 //  y=48..63  中文格言（16x16 点阵，最多 8 字）
 #define CLOCK_X   16     // 8 个字符 × 12px = 96px，(128-96)/2 = 16 居中
@@ -145,8 +145,6 @@ void showIp() {
 #define DATE_Y    4       // 8px 数字在 16px 行里垂直居中
 #define WK_X      96
 #define WK_Y      0
-#define ICON_X    112
-#define ICON_Y    18
 #define LUNAR_Y   32
 #define LUNAR_W   86      // 农历最多 5 个字（80px），留到 x=85
 #define WEATHER_X 88      // 天气：左边天气字 16px，右边温度右对齐到 127
@@ -177,7 +175,6 @@ char lastWk[8]                = {0};   // 汉字 UTF-8，一个字 3 字节，�
 char lastLunar[48]            = {0};   // 农历（一天只变一次）
 int  lastWxCode               = -99;   // 天气代码缓存，变了才重画
 int  lastWxTemp               = -99;   // 温度缓存
-int8_t lastWifi               = -1;   // -1 未画过, 0 断开, 1 已连
 
 void resetClockCache() {
   memset(lastChars, 0, sizeof(lastChars));
@@ -186,7 +183,6 @@ void resetClockCache() {
   memset(lastLunar, 0, sizeof(lastLunar));
   lastWxCode = -99;
   lastWxTemp = -99;
-  lastWifi  = -1;
   maximDirty = true;      // 格言区也重画
 }
 
@@ -254,27 +250,6 @@ void drawMaxim() {
   dma->fillRect(0, MAXIM_Y, PANEL_W, 16, dma->color565(0, 0, 0));   // 先清掉上一句
   const char *s = CN_MAXIMS[maximIdx];
   drawCnAt(s, (PANEL_W - cnLen(s)) / 2, MAXIM_Y, dma->color565(255, 255, 255));
-}
-
-// WiFi 图标：中间一个点 + 三段弧，16x12；只在连接状态变化时重画
-void drawWifiIcon(int x, int y, bool on) {
-  int8_t st = on ? 1 : 0;
-  if (st == lastWifi) return;
-  lastWifi = st;
-
-  dma->fillRect(x, y, 16, 12, dma->color565(0, 0, 0));
-  if (!on) return;
-
-  uint16_t c = dma->color565(0, 200, 255);
-  dma->fillRect(x + 7, y + 9, 2, 2, c);           // 圆点
-  for (int r = 4; r <= 10; r += 3) {              // 三段弧
-    for (int deg = 45; deg <= 135; deg += 5) {
-      float rad = deg * PI / 180.0f;
-      int px = x + 8 - (int)(cosf(rad) * r);
-      int py = y + 11 - (int)(sinf(rad) * r);
-      dma->drawPixel(px, py, c);
-    }
-  }
 }
 
 // ===== 公历 -> 农历（查 lunar_table.h 的小表；表外年份返回 false）=====
@@ -514,10 +489,7 @@ void drawClock() {
   // 3.5 天气（取到新数据才重画）
   drawWeather();
 
-  // 4. WiFi 图标（状态变化才重画）
-  drawWifiIcon(ICON_X, ICON_Y, WiFi.status() == WL_CONNECTED);
-
-  // 5. 中文格言（换句后才重画）
+  // 4. 中文格言（换句后才重画）
   drawMaxim();
 }
 
