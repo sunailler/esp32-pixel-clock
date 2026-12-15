@@ -1,15 +1,36 @@
-# ESP32 像素时钟（HUB75 · 4MB · 无 OTA · 无 GIF）
+# ESP32 像素时钟（P2.5 128×64 · 无 OTA · 无 GIF）
 
-基于 ESP32-D0WD-V3（WROOM-32 / 4MB Flash / 无 PSRAM）的 HUB75 点阵时钟精简工程，提供 Arduino IDE 与 PlatformIO 两套入口。
+基于 **ESP32-D0WD-V3（4MB Flash / 无 PSRAM）** 的 HUB75 点阵时钟，Arduino IDE 路线，已在实物上点亮并稳定运行。
 
-## 特性
+## 显示效果
 
-- NTP 校时，点阵显示 `HH:MM:SS`
-- WiFi 配置存 NVS，掉电不丢
-- 连不上自动进入 AP 配网（`PixelClock-Setup`，无密码）
-- Web 页面改 SSID / 密码 / 亮度，`/status` 返回 IP、信号、内存
-- **无 OTA**：单 app 分区，不支持在线升级，换固件走 USB 烧录
-- **无 GIF**：不做逐帧解码与帧缓存
+```
+2026-12-15   MON        ((•))
+        12:34:56
+████████████░░░░░░░░░░░░░░░░░░░
+```
+
+| 元素 | 位置 | 说明 |
+|---|---|---|
+| 日期 `2026-12-15` | x=1, y=1 | 浅蓝，跨天重画 |
+| 星期 `MON` | x=68, y=1 | 橙色，跨天重画 |
+| WiFi 图标 | x=110, y=0 | 连上才显示，代码绘制 16×12 |
+| 时间 `HH:MM:SS` | x=16, y=20 | 绿色，字号 2 |
+| 秒进度条 | y=56，高 6 | 每秒增长一格 |
+
+## 关键设计
+
+- **无 OTA**：`Huge APP (3MB No OTA/1MB SPIFFS)` 分区，换固件走 USB
+- **无 GIF**：不做逐帧解码，RAM 全留给显存
+- **单缓冲 + 差异重绘**：128×64 双缓冲要 128KB 内部 RAM，这块板分不到；改为只重绘变化的字符（带背景色覆盖），既省内存又不闪
+- **I2S 时钟 20MHz**：默认 10MHz 时帧率只有 300Hz 左右，半屏会闪
+- **先初始化屏再启动 WiFi**：WiFi 占 50–60KB 内部 RAM，顺序反了显存容易分配失败
+
+## 硬件
+
+- ESP32-D0WD-V3 开发板（4MB Flash，无 PSRAM）
+- P2.5 128×64 HUB75 模组，**1/32 扫描**（必须接 E）
+- 屏独立 5V 2A 以上供电，**与 ESP32 共地**
 
 ## 引脚
 
@@ -23,13 +44,9 @@
 | E | 18 | CLK | 14 |
 | LAT | 5 | OE | 4 |
 
-避开：GPIO6–11（接 SPI Flash）、GPIO34/35（仅输入，不能做输出）、GPIO12/15（启动 strapping，本板留空不用）。
+避开：GPIO6–11（SPI Flash）、GPIO34/35（仅输入）、GPIO12/15（启动 strapping）。
 
-剩余空闲：2、12、15、34、35。
-
-## Arduino IDE 用法（推荐）
-
-打开 `arduino/pixel_clock/pixel_clock.ino`，按下面设置，不需要自定义分区表：
+## Arduino IDE 设置
 
 | 菜单项 | 取值 |
 |---|---|
@@ -41,37 +58,32 @@
 | CPU Frequency | 240MHz |
 | Upload Speed | 921600 |
 
-库管理器装两个：
+库（库管理器）：
 
 1. `Adafruit GFX Library`（连带 Adafruit BusIO）
-2. `ESP32 HUB75 LED MATRIX PANEL DMA Display`（mrcodetastic 版）
+2. `ESP32 HUB75 LED MATRIX PANEL DMA Display`（mrcodetastic）
 
-`Huge APP` 就是官方内置的「3MB APP / 无 OTA」方案，正好对应本工程；`platformio.ini` 与分区 csv 是 PlatformIO 路线用的，Arduino 下可忽略。
+## 文件
 
-## PlatformIO 用法（可选）
-
-```bash
-pio run -t upload
-pio device monitor
-```
-
-| 分区 | 偏移 | 大小 |
-|---|---|---|
-| nvs | 0x9000 | 20 KB |
-| phy_init | 0xE000 | 4 KB |
-| factory (app) | 0x10000 | 3.4 MB |
-| littlefs | 0x380000 | 512 KB |
+| 文件 | 用途 |
+|---|---|
+| `arduino/pixel_clock/pixel_clock.ino` | 主程序：时钟 + 配网 + 日期/星期/WiFi 图标 |
+| `arduino/hub75_test/hub75_test.ino` | 点屏自检，不连 WiFi，串口打印 `begin()` 与 free heap |
+| `TROUBLESHOOTING.md` | 黑屏 / 闪屏排查清单 |
 
 ## 使用
 
-1. 首次上电显示 `NO WIFI`，手机连 `PixelClock-Setup`
-2. 打开 `http://192.168.4.1` 填 WiFi 名/密码，保存后自动重启
-3. 连上路由后屏幕走秒；之后可用路由器查到的 IP 访问配置页
-4. 换 WiFi：连上旧网或 AP 模式重新填；实在乱了就重烧固件
+1. 首次上电屏上显示 `WiFi Setup / PixelClock-Setup / 192.168.4.1`
+2. 手机连 `PixelClock-Setup`，浏览器打开 `192.168.4.1`
+3. 填 2.4G WiFi 名称和密码，保存后自动重启
+4. 连上后屏上先显示 3 秒本机 IP，再进入时钟
+5. 之后访问 `http://<IP>/` 调亮度（即时生效），`/status` 看 IP、信号、内存
 
-## 已知限制
+## 可调参数（sketch 顶部）
 
-- 无 PSRAM，静态图建议用原始 RGB565（128×64 = 16 KB/张）
-- E 引脚仅 1/32 扫描屏（64 行高）需要，1/16 扫描可给 `-1`
-- 若反复重启 / 内存不足，把 `cfg.double_buff` 改 `false`
-- P2.5 / P3 模组若是 FM6126A / ICN2038S 芯片，打开 `cfg.driver`
+```cpp
+#define COLOR_DEPTH 8                    // 8bit=64KB 显存；失败或紧张降到 6 / 4
+#define I2S_CLK HUB75_I2S_CFG::HZ_20M    // 花屏时逐级降到 16M / 15M / 10M
+```
+
+驱动芯片不是通用移位寄存器（FM6126A / ICN2038S）时，打开 `cfg.driver` 那行注释。
