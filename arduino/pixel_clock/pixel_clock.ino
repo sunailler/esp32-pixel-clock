@@ -14,7 +14,8 @@
  *   1. Adafruit GFX Library（会连带装 Adafruit BusIO）
  *   2. ESP32 HUB75 LED MATRIX PANEL DMA Display（作者 mrcodetastic）
  *
- * 功能：NTP 校时 + 点阵 HH:MM:SS + 公历(年月日)/农历/星期/天气/格言 + Web 配网/调亮度，无 OTA、无 GIF
+ * 功能：NTP 校时 + 点阵 HH:MM:SS + 公历(年月日)/农历/星期/天气/格言
+ *       + 手机网页配网/调亮度 + 网页上传自定义格言（存 NVS，掉电不丢），无 OTA、无 GIF
  */
 
 #include <WiFi.h>
@@ -23,7 +24,16 @@
 #include <time.h>
 #include <WiFiClientSecure.h>
 #include <ESP32-HUB75-MatrixPanel-I2S-DMA.h>
-#include "cn_font16.h"      // 16x16 中文字模 + 格言表，由 tools/gen_cn_font.py 生成
+// 中文字模（两个都由 tools/gen_cn_font.py 生成）：
+//   cn_font_full.h 完整字库 3775 字（GB2312 一级常用字），Flash 约 125KB —— 有就用它
+//   cn_font16.h    精简字库 92 字（内置格言 + 界面用字），Flash 约 3KB —— 没有完整库时的后备
+#if __has_include("cn_font_full.h")
+  #include "cn_font_full.h"
+  #define FONT_IS_FULL 1
+#else
+  #include "cn_font16.h"
+  #define FONT_IS_FULL 0
+#endif
 #include "lunar_table.h"    // 农历小表（2023-2045，115 字节），由 tools/gen_lunar_table.py 生成
 
 // ===================== 屏参 =====================
@@ -168,6 +178,17 @@ uint8_t  maximIdx    = 0;
 bool     maximDirty  = true;
 uint32_t lastMaximMs = 0;
 
+// ===== 自定义格言（网页上传，存 NVS）=====
+#define MAX_CUSTOM  24                       // 最多存 24 句自定义
+#define MAXIM_CHARS 8                        // 一句最多 8 个汉字（128px）
+#define MAXIM_BYTES (MAXIM_CHARS * 3 + 1)    // UTF-8 一个汉字 3 字节
+
+static char    customLines[MAX_CUSTOM][MAXIM_BYTES];
+static uint8_t customCount = 0;
+static const char *maximPool[MAX_CUSTOM + CN_MAXIM_COUNT];   // 自定义在前，内置在后
+static uint8_t maximTotal = 0;
+static String  pageMsg;                  // 网页顶部提示条
+
 // ===== 差异重绘缓存：每个元素只在内容变化时才动 =====
 char lastChars[CLOCK_LEN + 1] = {0};
 char lastDate[12]             = {0};   // 年月日有效性用 20261215 判
@@ -186,7 +207,7 @@ void resetClockCache() {
   maximDirty = true;      // 格言区也重画
 }
 
-// ===== 中文格言（16x16 点阵，字模在 cn_font16.h）=====
+// ===== 中文（16x16 点阵，字模在 cn_font16.h）=====
 // 从 UTF-8 串里取一个码位
 uint16_t utf8Next(const char **p) {
   const unsigned char *s = (const unsigned char *)*p;
@@ -200,11 +221,16 @@ uint16_t utf8Next(const char **p) {
   return cp;
 }
 
+// 字模按码位升序，用二分查找（3775 个字，线性扫太慢）
 const uint16_t *findGlyph(uint16_t cp) {
-  for (int i = 0; i < CN_FONT_COUNT; i++) {
-    if (CN_FONT[i].cp == cp) return CN_FONT[i].rows;
+  int lo = 0, hi = CN_FONT_COUNT - 1;
+  while (lo <= hi) {
+    int mid = (lo + hi) >> 1;
+    if (CN_FONT[mid].cp == cp) return CN_FONT[mid].rows;
+    if (CN_FONT[mid].cp < cp) lo = mid + 1;
+    else                      hi = mid - 1;
   }
-  return nullptr;          // 字库没有这个字，跳过不画
+  return nullptr;          // 字库没有这个字
 }
 
 // 一句中文占多少像素（每个字 16px）
@@ -235,20 +261,93 @@ void drawCnAt(const char *utf8, int x0, int y, uint16_t color) {
   }
 }
 
+// ===== 格言池：自定义 + 内置 =====
+void rebuildPool() {
+  maximTotal = 0;
+  for (uint8_t i = 0; i < customCount && maximTotal < MAX_CUSTOM; i++)
+    maximPool[maximTotal++] = customLines[i];
+  for (int i = 0; i < CN_MAXIM_COUNT; i++)
+    maximPool[maximTotal++] = CN_MAXIMS[i];
+  if (maximIdx >= maximTotal) maximIdx = 0;
+  maximDirty = true;
+}
+
+// 把多行文本解析成格言数组：超 8 字截断、字库没有的字跳过；返回被跳过的字（最多 20 个）
+String parseMaxims(const char *txt) {
+  String miss;
+  uint8_t n = 0;
+  const char *p = txt;
+
+  while (*p && n < MAX_CUSTOM) {
+    // 跳行首空白
+    if (*p == '\r' || *p == '\n' || *p == ' ' || *p == '\t') { p++; continue; }
+
+    char line[MAXIM_BYTES];
+    uint8_t ln = 0, cn = 0;
+
+    while (*p && *p != '\n' && *p != '\r') {
+      const char *q = p;
+      uint16_t cp = utf8Next(&q);
+      if (cp == ' ' || cp == '\t') { p = q; continue; }        // 空格不进屏
+      if (cn >= MAXIM_CHARS)       { p = q; continue; }        // 超 8 字截断
+      if (!findGlyph(cp)) {                                    // 字库没有：跳过并记录
+        if (miss.length() < 60) for (const char *r = p; r < q; r++) miss += *r;
+        p = q;
+        continue;
+      }
+      uint8_t len = (uint8_t)(q - p);
+      if (ln + len >= MAXIM_BYTES) break;
+      memcpy(line + ln, p, len);
+      ln += len;
+      cn++;
+      p = q;
+    }
+
+    line[ln] = 0;
+    if (ln) strcpy(customLines[n++], line);
+    while (*p == '\n' || *p == '\r') p++;
+  }
+
+  customCount = n;
+  return miss;
+}
+
+void saveMaxims() {
+  String s;
+  for (uint8_t i = 0; i < customCount; i++) {
+    if (i) s += '\n';
+    s += customLines[i];
+  }
+  prefs.begin("cfg", false);
+  prefs.putString("maxim", s);
+  prefs.end();
+  rebuildPool();
+}
+
+void loadMaxims() {
+  prefs.begin("cfg", true);
+  String s = prefs.getString("maxim", "");
+  prefs.end();
+  if (s.length()) parseMaxims(s.c_str());
+  rebuildPool();
+}
+
 // 随机换一句（不会和当前这句重复）
 void nextMaxim() {
-  if (CN_MAXIM_COUNT > 1) {
-    maximIdx = (maximIdx + 1 + esp_random() % (CN_MAXIM_COUNT - 1)) % CN_MAXIM_COUNT;
+  if (maximTotal > 1) {
+    uint8_t old = maximIdx;
+    maximIdx = esp_random() % maximTotal;
+    if (maximIdx == old) maximIdx = (maximIdx + 1) % maximTotal;
   }
   maximDirty  = true;
   lastMaximMs = millis();
 }
 
 void drawMaxim() {
-  if (!maximDirty) return;
+  if (!maximDirty || maximTotal == 0) return;
   maximDirty = false;
   dma->fillRect(0, MAXIM_Y, PANEL_W, 16, dma->color565(0, 0, 0));   // 先清掉上一句
-  const char *s = CN_MAXIMS[maximIdx];
+  const char *s = maximPool[maximIdx];
   drawCnAt(s, (PANEL_W - cnLen(s)) / 2, MAXIM_Y, dma->color565(255, 255, 255));
 }
 
@@ -520,24 +619,118 @@ void setupHUB75() {
 }
 
 // ===================== Web =====================
+void redirectHome() {
+  server.sendHeader("Location", "/");
+  server.send(302, "text/plain", "");
+}
+
+// 手机优先的页面外壳（暗色、单列、输入框 16px 防 iOS 自动放大）
+void pageHead(String &h) {
+  h += "<!DOCTYPE html><html lang='zh-CN'><head><meta charset='utf-8'>";
+  h += "<meta name='viewport' content='width=device-width,initial-scale=1,maximum-scale=1'>";
+  h += "<meta name='theme-color' content='#0e1013'><title>像素时钟</title><style>";
+  h += "*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}";
+  h += "body{margin:0;padding:16px 14px 30px;background:#0e1013;color:#e7eaf0;"
+       "font:16px/1.55 -apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',sans-serif}";
+  h += "@media(min-width:620px){body{max-width:560px;margin:0 auto}}";
+  h += "h1{font-size:19px;margin:0 0 14px;font-weight:600}";
+  h += ".card{background:#181b21;border:1px solid #242932;border-radius:14px;padding:14px 15px;margin-bottom:12px}";
+  h += ".card h2{font-size:14px;margin:0 0 10px;color:#9aa3b2;font-weight:600;letter-spacing:.5px}";
+  h += ".row{display:flex;justify-content:space-between;gap:12px;padding:6px 0;font-size:15px;border-bottom:1px solid #21262e}";
+  h += ".row:last-child{border-bottom:0}.k{color:#8b93a1;flex:0 0 auto}.v{text-align:right;word-break:break-all}";
+  h += "label{display:block;font-size:13px;color:#8b93a1;margin:12px 0 6px}";
+  h += "input[type=text],input[type=password],input[type=number],textarea{width:100%;padding:12px;border-radius:10px;"
+       "border:1px solid #2c323c;background:#0e1013;color:#e7eaf0;font-size:16px;font-family:inherit;-webkit-appearance:none}";
+  h += "textarea{min-height:164px;line-height:1.7;resize:vertical}";
+  h += "input[type=file]{width:100%;padding:11px;border:1px dashed #2c323c;border-radius:10px;background:#0e1013;"
+       "color:#9aa3b2;font-size:14px}";
+  h += "button,.btn{display:block;width:100%;padding:13px;margin-top:12px;border:0;border-radius:11px;"
+       "background:#2f7cf6;color:#fff;font:600 16px/1.2 inherit;text-align:center;text-decoration:none;-webkit-appearance:none}";
+  h += ".btn.gray{background:#232831;color:#cfd6e2}.btn.red{background:#2a1c1f;color:#ff9a9a}";
+  h += ".chips{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0 2px}";
+  h += ".chip{display:flex;align-items:center;gap:9px;background:#0e1013;border:1px solid #2c323c;"
+       "border-radius:9px;padding:7px 11px;font-size:15px}";
+  h += ".chip a{color:#ff9a9a;text-decoration:none;line-height:1;font-size:15px}";
+  h += ".msg{background:#2a2114;border-color:#4d3c1c;color:#ffcf7a;font-size:14px}";
+  h += ".hint{font-size:13px;color:#6b7383;margin:10px 0 0;line-height:1.55}";
+  h += "</style></head><body>";
+}
+
 void handleRoot() {
   String h;
-  h.reserve(1200);
-  h += "<!DOCTYPE html><html><head><meta charset='utf-8'>";
-  h += "<meta name='viewport' content='width=device-width,initial-scale=1'>";
-  h += "<title>像素时钟</title></head>";
-  h += "<body style='font-family:sans-serif;padding:16px;max-width:420px'>";
-  h += "<h3>像素时钟设置</h3>";
+  h.reserve(4200);
+  pageHead(h);
+
+  h += "<h1>像素时钟</h1>";
+
+  if (pageMsg.length()) {
+    h += "<div class='card msg'>" + pageMsg + "</div>";
+    pageMsg = "";
+  }
+
+  // ---- 状态 ----
+  h += "<div class='card'><h2>运行状态</h2>";
+  h += "<div class='row'><span class='k'>IP</span><span class='v'>" + WiFi.localIP().toString() + "</span></div>";
+  h += "<div class='row'><span class='k'>信号</span><span class='v'>" + String(WiFi.RSSI()) + " dBm</span></div>";
+  h += "<div class='row'><span class='k'>亮度</span><span class='v'>" + String(brightness) + "</span></div>";
+  h += "<div class='row'><span class='k'>天气</span><span class='v'>" +
+       (wxValid ? String(wmoChar(wxCode)) + " " + String(wxTemp) + "&deg;C" : String("未取到")) + "</span></div>";
+  h += "<div class='row'><span class='k'>正在显示</span><span class='v'>" +
+       String(maximTotal ? maximPool[maximIdx] : "--") + "</span></div>";
+  h += "<div class='row'><span class='k'>可用格言</span><span class='v'>自定义 " +
+       String(customCount) + " + 内置 " + String(CN_MAXIM_COUNT) + "</span></div>";
+  h += "</div>";
+
+  // ---- 格言管理 ----
+  h += "<div class='card'><h2>我的格言</h2>";
+  if (customCount) {
+    h += "<div class='chips'>";
+    for (uint8_t i = 0; i < customCount; i++) {
+      h += "<span class='chip'>" + String(customLines[i]) +
+           "<a href='/del?i=" + String(i) + "'>&times;</a></span>";
+    }
+    h += "</div>";
+  } else {
+    h += "<p class='hint'>还没上传过，现在只播内置的 " + String(CN_MAXIM_COUNT) + " 句。</p>";
+  }
+
+  h += "<form method='POST' action='/maxims'>";
+  h += "<label>一句一行，最多 " + String(MAX_CUSTOM) + " 句、每句最多 8 个字</label>";
+  h += "<textarea name='m' placeholder='一行一句，比如：\n天道酬勤\n早睡早起\n'>";
+  for (uint8_t i = 0; i < customCount; i++) {
+    if (i) h += "\n";
+    h += customLines[i];
+  }
+  h += "</textarea>";
+  h += "<button type='submit'>保存格言</button></form>";
+
+  h += "<form method='POST' action='/upload' enctype='multipart/form-data'>";
+  h += "<label>或者直接传一个 txt 文件（UTF-8，一行一句）</label>";
+  h += "<input type='file' name='f' accept='.txt,text/plain'>";
+  h += "<button type='submit' class='btn gray'>上传文件</button></form>";
+
+  h += "<a class='btn gray' href='/next'>马上换一句</a>";
+  if (customCount) h += "<a class='btn red' href='/reset'>清空自定义，只留内置</a>";
+  h += "<p class='hint'>字库是 16&times;16 点阵，当前 " + String(CN_FONT_COUNT) + " 个字；"
+       "字库里没有的生僻字会自动跳过，超过 8 个字的部分会被截掉。";
+#if !FONT_IS_FULL
+  h += "<br>装的是精简字库，只认内置格言那 92 个字。想要随便写，把 cn_font_full.h"
+       "（3775 个常用字）放进这个文件夹重新编译即可。";
+#endif
+  h += "</p>";
+  h += "</div>";
+
+  // ---- 网络与显示 ----
+  h += "<div class='card'><h2>网络与显示</h2>";
   h += "<form method='POST' action='/save'>";
-  h += "WiFi 名称<br><input name='s' style='width:100%' value='" + ssid + "'><br><br>";
-  h += "WiFi 密码<br><input name='p' type='password' style='width:100%' placeholder='留空则不改'><br><br>";
-  h += "亮度 0-255<br><input name='b' type='number' min='0' max='255' value='" + String(brightness) + "'><br><br>";
-  h += "<button type='submit' style='padding:8px 16px'>保存</button>";
-  h += "</form>";
-  h += "<p style='margin-top:20px'>当前天气：" +
-       (wxValid ? String(wmoChar(wxCode)) + " " + String(wxTemp) + "&deg;C" : String("未取到")) + "</p>";
-  h += "<p>当前格言：" + String(CN_MAXIMS[maximIdx]) + "</p>";
-  h += "<p><a href='/next' style='display:inline-block;padding:8px 16px;background:#eee;color:#000;text-decoration:none'>换一句格言</a></p>";
+  h += "<label>WiFi 名称</label><input type='text' name='s' value='" + ssid + "' autocapitalize='off' autocorrect='off'>";
+  h += "<label>WiFi 密码</label><input type='password' name='p' placeholder='留空则不改'>";
+  h += "<label>亮度 0-255（改完立即生效，不用重启）</label>";
+  h += "<input type='number' name='b' min='0' max='255' value='" + String(brightness) + "'>";
+  h += "<button type='submit'>保存并应用</button></form>";
+  h += "<p class='hint'>只有改 WiFi 名称或密码才会重启；只调亮度即时生效。</p>";
+  h += "</div>";
+
   h += "</body></html>";
   server.send(200, "text/html; charset=utf-8", h);
 }
@@ -559,19 +752,89 @@ void handleSave() {
   dma->setBrightness8(brightness);
 
   if (credChanged) {
-    server.send(200, "text/plain; charset=utf-8", "WiFi 已保存，正在重启连接");
-    delay(600);
+    pageMsg = "WiFi 已保存，正在重启连接";
+    server.send(200, "text/html; charset=utf-8",
+                "<meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+                "<body style='font:16px/1.6 sans-serif;padding:24px;background:#0e1013;color:#e7eaf0'>"
+                "WiFi 已保存，正在重启连接…<br><a style='color:#2f7cf6' href='/'>稍等 10 秒回到这里</a></body>");
+    delay(800);
     ESP.restart();
   } else {
-    server.send(200, "text/plain; charset=utf-8", "亮度已更新，无需重启");
+    pageMsg = "亮度已改为 " + String(brightness);
+    redirectHome();
   }
+}
+
+// 文字方式保存格言（textarea 提交）
+void handleSaveMaxims() {
+  String miss = parseMaxims(server.arg("m").c_str());
+  saveMaxims();
+  pageMsg = "已保存 " + String(customCount) + " 句自定义格言";
+  if (miss.length()) pageMsg += "；字库没有、已跳过：" + miss;
+  redirectHome();
+}
+
+// 文件方式上传格言（multipart，边收边存，最多 1KB）
+static char     upBuf[1024];
+static uint16_t upLen = 0;
+static bool     upTrunc = false;      // 文件超过 1KB 只读前半段
+
+void handleUploadData() {
+  HTTPUpload &up = server.upload();
+  if (up.status == UPLOAD_FILE_START) {
+    upLen = 0;
+    upTrunc = false;
+    upBuf[0] = 0;
+  } else if (up.status == UPLOAD_FILE_WRITE) {
+    if (upLen + up.currentSize < sizeof(upBuf)) {
+      memcpy(upBuf + upLen, up.buf, up.currentSize);
+      upLen += up.currentSize;
+      upBuf[upLen] = 0;
+    } else {
+      upTrunc = true;
+    }
+  }
+}
+
+void handleUploadDone() {
+  String miss = parseMaxims(upBuf);
+  saveMaxims();
+  pageMsg = "文件已导入 " + String(customCount) + " 句";
+  if (upTrunc) pageMsg += "（文件超过 1KB，只读了前面部分）";
+  if (miss.length()) pageMsg += "；字库没有、已跳过：" + miss;
+  redirectHome();
+}
+
+void handleDelMaxim() {
+  int i = server.arg("i").toInt();
+  if (i >= 0 && i < customCount) {
+    for (uint8_t k = i; k + 1 < customCount; k++) strcpy(customLines[k], customLines[k + 1]);
+    customCount--;
+    saveMaxims();
+    pageMsg = "已删除一句";
+  }
+  redirectHome();
+}
+
+void handleResetMaxims() {
+  customCount = 0;
+  saveMaxims();
+  pageMsg = "已清空自定义，只播内置格言";
+  redirectHome();
+}
+
+void handleNextMaxim() {
+  nextMaxim();
+  redirectHome();
 }
 
 void handleStatus() {
   String j = "{\"ip\":\"" + WiFi.localIP().toString() + "\",";
   j += "\"rssi\":" + String(WiFi.RSSI()) + ",";
   j += "\"bright\":" + String(brightness) + ",";
-  j += "\"maxim\":\"" + String(CN_MAXIMS[maximIdx]) + "\",";
+  j += "\"maxim\":\"" + String(maximTotal ? maximPool[maximIdx] : "") + "\",";
+  j += "\"custom\":" + String(customCount) + ",";
+  j += "\"font\":" + String(CN_FONT_COUNT) + ",";
   j += "\"weather\":\"" + String(wxValid ? wmoChar(wxCode) : "--") + " " + String(wxTemp) + "C\",";
   j += "\"heap\":" + String(ESP.getFreeHeap()) + "}";
   server.send(200, "application/json", j);
@@ -580,12 +843,12 @@ void handleStatus() {
 void setupWeb() {
   server.on("/", handleRoot);
   server.on("/save", HTTP_POST, handleSave);
+  server.on("/maxims", HTTP_POST, handleSaveMaxims);
+  server.on("/upload", HTTP_POST, handleUploadDone, handleUploadData);
+  server.on("/del", handleDelMaxim);
+  server.on("/reset", handleResetMaxims);
+  server.on("/next", handleNextMaxim);
   server.on("/status", handleStatus);
-  server.on("/next", []() {          // 手机点一下换一句
-    nextMaxim();
-    server.sendHeader("Location", "/");
-    server.send(302, "text/plain", "");
-  });
   server.begin();
 }
 
@@ -604,9 +867,10 @@ bool wifiConnect(uint8_t tries) {
 void setup() {
   Serial.begin(115200);
   loadCfg();
+  loadMaxims();
   setupHUB75();
 
-  maximIdx    = esp_random() % CN_MAXIM_COUNT;   // 每次上电随机一句
+  maximIdx    = maximTotal ? esp_random() % maximTotal : 0;   // 每次上电随机一句
   lastMaximMs = millis();
 
   if (!wifiConnect(30)) {
