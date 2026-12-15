@@ -15,7 +15,8 @@
  *   2. ESP32 HUB75 LED MATRIX PANEL DMA Display（作者 mrcodetastic）
  *
  * 功能：NTP 校时 + 点阵 HH:MM:SS + 公历(年月日)/农历/星期/天气/格言
- *       + 手机网页配网/调亮度 + 网页上传自定义格言（存 NVS，掉电不丢），无 OTA、无 GIF
+ *       + 手机网页配网/调亮度 + 网页上传自定义格言 + 三种显示模式（时钟 / 滚动字幕 / 图片二维码）
+ *       内容全部存板子 Flash，手机改完即时生效，不用重新烧录；无 OTA、无 GIF
  */
 
 #include <WiFi.h>
@@ -23,6 +24,7 @@
 #include <Preferences.h>
 #include <time.h>
 #include <WiFiClientSecure.h>
+#include <LittleFS.h>
 #include <ESP32-HUB75-MatrixPanel-I2S-DMA.h>
 // 中文字模（两个都由 tools/gen_cn_font.py 生成）：
 //   cn_font_full.h 完整字库 3775 字（GB2312 一级常用字），Flash 约 125KB —— 有就用它
@@ -79,13 +81,40 @@ MatrixPanel_I2S_DMA *dma = nullptr;
 String ssid, pass;
 uint8_t brightness = 60;
 
+// ===== 显示模式：0=时钟 1=滚动字幕 2=图片（都存 NVS，手机上切，不用重烧）=====
+#define MODE_CLOCK 0
+#define MODE_TEXT  1
+#define MODE_IMG   2
+uint8_t dispMode = MODE_CLOCK;
+
+#define MARQ_BYTES 400          // 字幕最多 120 个汉字（UTF-8 3 字节）
+static char marqText[MARQ_BYTES] = "";
+static int  scrollX = PANEL_W;
+static uint32_t lastScrollMs = 0;
+
+#define IMG_SLOTS 8             // 最多存 8 张图，每张 1KB
+#define IMG_BYTES 1024          // 128*64/8，1bpp，高位在左
+static uint8_t imgBuf[IMG_BYTES];
+static int8_t  imgIdx = -1;
+static bool    imgDirty = true;
+
 // ===================== 配置读写 =====================
 void loadCfg() {
   prefs.begin("cfg", true);
   ssid = prefs.getString("ssid", "");
   pass = prefs.getString("pass", "");
   brightness = prefs.getUChar("bright", 60);
+  dispMode   = prefs.getUChar("mode", MODE_CLOCK);
+  uint8_t ii = prefs.getUChar("img", 255);
+  imgIdx     = (ii == 255) ? -1 : (int8_t)ii;
+  String mq  = prefs.getString("marq", "");
   prefs.end();
+
+  if (dispMode > MODE_IMG) dispMode = MODE_CLOCK;
+  uint16_t n = mq.length();
+  if (n > MARQ_BYTES - 1) n = MARQ_BYTES - 1;
+  memcpy(marqText, mq.c_str(), n);
+  marqText[n] = 0;
 }
 
 void saveCfg(const String &s, const String &p, uint8_t b) {
@@ -258,6 +287,94 @@ void drawCnAt(const char *utf8, int x0, int y, uint16_t color) {
       }
     }
     i++;                       // 缺字也占一格，句子里不会错位
+  }
+}
+
+// ===== 模式切换（写 NVS，断电不丢）=====
+void setMode(uint8_t m) {
+  dispMode = m;
+  prefs.begin("cfg", false);
+  prefs.putUChar("mode", m);
+  prefs.end();
+  dma->clearScreen();
+  resetClockCache();
+  scrollX = PANEL_W;
+  lastScrollMs = millis();
+  imgDirty = true;
+}
+
+// ===== 滚动字幕：满屏 16px 汉字，从右往左滚 =====
+void drawMarquee() {
+  if (!marqText[0]) return;
+  uint32_t now = millis();
+  if (now - lastScrollMs < 40) return;      // 25 帧/秒
+  lastScrollMs = now;
+
+  int w = cnLen(marqText);
+  if (scrollX < -w) scrollX = PANEL_W;      // 滚完一整句后从右边重来
+  else              scrollX--;
+
+  dma->fillScreen(0);
+  uint16_t c = dma->color565(255, 255, 255);
+  const char *p = marqText;
+  int x0 = scrollX;
+  while (*p) {
+    uint16_t cp = utf8Next(&p);
+    const uint16_t *g = findGlyph(cp);
+    if (g && x0 > -MAXIM_PX && x0 < PANEL_W) {
+      for (uint8_t r = 0; r < 16; r++) {
+        uint16_t bits = g[r];
+        if (!bits) continue;
+        for (uint8_t cc = 0; cc < 16; cc++) {
+          if (!(bits & (0x8000 >> cc))) continue;
+          int x = x0 + cc;
+          if (x >= 0 && x < PANEL_W) dma->drawPixel(x, 24 + r, c);   // 垂直居中
+        }
+      }
+    }
+    x0 += MAXIM_PX;
+  }
+}
+
+// ===== 图片 / 二维码：128x64 单色位图，存在 SPIFFS =====
+static void imgPath(char *buf, size_t n, int i) { snprintf(buf, n, "/img%d.bin", i); }
+
+bool slotUsed(int i) {
+  char path[16];
+  imgPath(path, sizeof(path), i);
+  return LittleFS.exists(path);
+}
+
+bool loadImage(int idx) {
+  if (idx < 0) { imgIdx = -1; imgDirty = true; return false; }
+  char path[16];
+  imgPath(path, sizeof(path), idx);
+  File f = LittleFS.open(path, "r");
+  bool ok = false;
+  if (f) {
+    ok = (f.size() == IMG_BYTES) && (f.read(imgBuf, IMG_BYTES) == IMG_BYTES);
+    f.close();
+  }
+  imgIdx = ok ? (int8_t)idx : -1;
+  imgDirty = true;
+  Serial.printf("[IMG] slot %d -> %s\n", idx, ok ? "ok" : "fail");
+  return ok;
+}
+
+void drawImage() {
+  if (!imgDirty) return;
+  imgDirty = false;
+  dma->fillScreen(0);
+  if (imgIdx < 0) return;
+  uint16_t c = dma->color565(255, 255, 255);
+  for (int y = 0; y < PANEL_H; y++) {
+    const uint8_t *row = imgBuf + y * (PANEL_W / 8);
+    for (int b = 0; b < PANEL_W / 8; b++) {
+      uint8_t v = row[b];
+      if (!v) continue;
+      for (int k = 0; k < 8; k++)
+        if (v & (0x80 >> k)) dma->drawPixel(b * 8 + k, y, c);
+    }
   }
 }
 
@@ -649,8 +766,10 @@ void pageHead(String &h) {
   h += ".btn.gray{background:#232831;color:#cfd6e2}.btn.red{background:#2a1c1f;color:#ff9a9a}";
   h += ".chips{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0 2px}";
   h += ".chip{display:flex;align-items:center;gap:9px;background:#0e1013;border:1px solid #2c323c;"
-       "border-radius:9px;padding:7px 11px;font-size:15px}";
+       "border-radius:9px;padding:7px 11px;font-size:15px;text-decoration:none;color:#e7eaf0}";
+  h += ".chip.on{background:#2f7cf6;border-color:#2f7cf6;color:#fff}";
   h += ".chip a{color:#ff9a9a;text-decoration:none;line-height:1;font-size:15px}";
+  h += ".chip a.v{color:#7fb3ff}";
   h += ".msg{background:#2a2114;border-color:#4d3c1c;color:#ffcf7a;font-size:14px}";
   h += ".hint{font-size:13px;color:#6b7383;margin:10px 0 0;line-height:1.55}";
   h += "</style></head><body>";
@@ -679,7 +798,16 @@ void handleRoot() {
        String(maximTotal ? maximPool[maximIdx] : "--") + "</span></div>";
   h += "<div class='row'><span class='k'>可用格言</span><span class='v'>自定义 " +
        String(customCount) + " + 内置 " + String(CN_MAXIM_COUNT) + "</span></div>";
+  h += "<div class='row'><span class='k'>显示模式</span><span class='v'>" +
+       String(dispMode == MODE_CLOCK ? "时钟" : (dispMode == MODE_TEXT ? "滚动字幕" : "图片")) + "</span></div>";
   h += "</div>";
+
+  // ---- 显示模式 ----
+  h += "<div class='card'><h2>显示模式</h2><div class='chips'>";
+  h += "<a class='chip" + String(dispMode == MODE_CLOCK ? " on" : "") + "' href='/mode?m=0'>时钟</a>";
+  h += "<a class='chip" + String(dispMode == MODE_TEXT ? " on" : "") + "' href='/mode?m=1'>滚动字幕</a>";
+  h += "<a class='chip" + String(dispMode == MODE_IMG ? " on" : "") + "' href='/mode?m=2'>图片</a>";
+  h += "</div><p class='hint'>三种内容都在这个网页里改，存板子 Flash，改完立刻生效，不用重新烧录。</p></div>";
 
   // ---- 格言管理 ----
   h += "<div class='card'><h2>我的格言</h2>";
@@ -720,6 +848,40 @@ void handleRoot() {
   h += "</p>";
   h += "</div>";
 
+  // ---- 滚动字幕 ----
+  h += "<div class='card'><h2>滚动字幕</h2>";
+  h += "<form method='POST' action='/text'>";
+  h += "<label>随便写，从右往左滚（建议 40 字以内，最多 120 字）</label>";
+  h += "<textarea name='t' style='min-height:110px'>" + String(marqText) + "</textarea>";
+  h += "<button type='submit'>保存并显示</button></form>";
+  h += "<p class='hint'>字库里没有的生僻字会自动跳过。</p></div>";
+
+  // ---- 图片 / 二维码 ----
+  h += "<div class='card'><h2>图片 / 二维码</h2>";
+  h += "<label>选一张图（照片、网页截图、二维码都行），自动压成 128&times;64 黑白</label>";
+  h += "<input type='file' id='f' accept='image/*'>";
+  h += "<img id='pv' style='display:none;width:128px;height:64px;image-rendering:pixelated;"
+       "margin-top:10px;border:1px solid #2c323c;background:#000'>";
+  h += "<button type='button' onclick='up()'>上传并显示</button>";
+  h += "<div id='st' class='hint'></div>";
+  {
+    bool any = false;
+    for (int i = 0; i < IMG_SLOTS; i++) if (slotUsed(i)) { any = true; break; }
+    if (any) {
+      h += "<div class='chips'>";
+      for (int i = 0; i < IMG_SLOTS; i++) {
+        if (!slotUsed(i)) continue;
+        h += "<span class='chip'>图 " + String(i + 1) +
+             "<a class='v' href='/mode?m=2&i=" + String(i) + "'>看</a>" +
+             "<a href='/imgdel?i=" + String(i) + "'>&times;</a></span>";
+      }
+      h += "</div>";
+    } else {
+      h += "<p class='hint'>还没有图片。最多存 " + String(IMG_SLOTS) + " 张，每张 1KB。</p>";
+    }
+  }
+  h += "</div>";
+
   // ---- 网络与显示 ----
   h += "<div class='card'><h2>网络与显示</h2>";
   h += "<form method='POST' action='/save'>";
@@ -730,6 +892,36 @@ void handleRoot() {
   h += "<button type='submit'>保存并应用</button></form>";
   h += "<p class='hint'>只有改 WiFi 名称或密码才会重启；只调亮度即时生效。</p>";
   h += "</div>";
+
+  // 图片 -> 128x64 单色位图（Floyd-Steinberg 抖动），multipart 直传
+  h += "<script>";
+  h += "async function conv(file){";
+  h += "const bmp=await createImageBitmap(file);";
+  h += "const c=document.createElement('canvas');c.width=128;c.height=64;";
+  h += "const x=c.getContext('2d');x.fillStyle='#000';x.fillRect(0,0,128,64);";
+  h += "const s=Math.max(128/bmp.width,64/bmp.height),w=bmp.width*s,hh=bmp.height*s;";
+  h += "x.drawImage(bmp,(128-w)/2,(64-hh)/2,w,hh);";
+  h += "const d=x.getImageData(0,0,128,64).data,g=new Float32Array(8192);";
+  h += "for(let i=0;i<8192;i++)g[i]=d[i*4]*0.299+d[i*4+1]*0.587+d[i*4+2]*0.114;";
+  h += "const out=new Uint8Array(1024);";
+  h += "for(let y=0;y<64;y++)for(let xx=0;xx<128;xx++){";
+  h += "const i=y*128+xx,old=g[i],nv=old>110?255:0;";
+  h += "if(nv)out[y*16+(xx>>3)]|=0x80>>(xx&7);";
+  h += "const e=old-nv;";
+  h += "if(xx+1<128)g[i+1]+=e*7/16;";
+  h += "if(y+1<64){if(xx>0)g[i+127]+=e*3/16;g[i+128]+=e*5/16;if(xx+1<128)g[i+129]+=e/16;}";
+  h += "}return {out,c};}";
+  h += "async function up(){const f=document.getElementById('f').files[0],st=document.getElementById('st');";
+  h += "if(!f){st.textContent='先选一张图';return;}";
+  h += "st.textContent='正在转换…';";
+  h += "const r=await conv(f);const pv=document.getElementById('pv');";
+  h += "pv.src=r.c.toDataURL();pv.style.display='block';";
+  h += "const fd=new FormData();fd.append('f',new Blob([r.out],{type:'application/octet-stream'}),'img.bin');";
+  h += "st.textContent='正在上传…';";
+  h += "const res=await fetch('/img',{method:'POST',body:fd});";
+  h += "st.textContent=res.ok?'已上传，正在切到图片模式…':'上传失败，重试一次';";
+  h += "if(res.ok)setTimeout(()=>location.href='/',900);}";
+  h += "</script>";
 
   h += "</body></html>";
   server.send(200, "text/html; charset=utf-8", h);
@@ -828,6 +1020,107 @@ void handleNextMaxim() {
   redirectHome();
 }
 
+// ===================== 模式 / 字幕 / 图片 =====================
+void handleMode() {
+  int m = server.arg("m").toInt();
+  if (m < 0 || m > MODE_IMG) m = MODE_CLOCK;
+
+  if (m == MODE_IMG) {
+    if (server.hasArg("i")) {
+      loadImage(server.arg("i").toInt());
+    } else if (imgIdx < 0) {
+      for (int k = 0; k < IMG_SLOTS; k++) if (slotUsed(k)) { loadImage(k); break; }
+    }
+  }
+  setMode((uint8_t)m);
+  pageMsg = (m == MODE_CLOCK) ? "已切到时钟"
+          : (m == MODE_TEXT ? "已切到滚动字幕" : "已切到图片模式");
+  redirectHome();
+}
+
+// 字幕保存：只留字库里有的字，最多 120 个
+void handleText() {
+  String t = server.arg("t");
+  String out;
+  const char *p = t.c_str();
+  int n = 0;
+  while (*p && n < 120) {
+    const char *q = p;
+    uint16_t cp = utf8Next(&q);
+    if (cp == '\n' || cp == '\r') { p = q; continue; }
+    if (!findGlyph(cp)) { p = q; continue; }
+    for (const char *r = p; r < q; r++) out += *r;
+    p = q;
+    n++;
+  }
+  if (out.length() > MARQ_BYTES - 1) out = out.substring(0, MARQ_BYTES - 1);
+
+  prefs.begin("cfg", false);
+  prefs.putString("marq", out);
+  prefs.end();
+
+  uint16_t len = out.length();
+  memcpy(marqText, out.c_str(), len);
+  marqText[len] = 0;
+
+  setMode(MODE_TEXT);
+  pageMsg = "字幕已保存，共 " + String(n) + " 个字";
+  redirectHome();
+}
+
+static uint8_t  imgUp[IMG_BYTES];
+static uint16_t imgUpLen = 0;
+
+void handleImgData() {
+  HTTPUpload &up = server.upload();
+  if (up.status == UPLOAD_FILE_START) {
+    imgUpLen = 0;
+  } else if (up.status == UPLOAD_FILE_WRITE) {
+    if (imgUpLen + up.currentSize <= IMG_BYTES) {
+      memcpy(imgUp + imgUpLen, up.buf, up.currentSize);
+      imgUpLen += up.currentSize;
+    }
+  }
+}
+
+void handleImgDone() {
+  if (imgUpLen != IMG_BYTES) {
+    pageMsg = "图片数据不完整（收到 " + String(imgUpLen) + " 字节，应为 1024），再试一次";
+    redirectHome();
+    return;
+  }
+  int slot = -1;
+  for (int i = 0; i < IMG_SLOTS; i++) if (!slotUsed(i)) { slot = i; break; }
+  if (slot < 0) slot = (imgIdx >= 0) ? imgIdx : 0;
+
+  char path[16];
+  imgPath(path, sizeof(path), slot);
+  File f = LittleFS.open(path, "w");
+  bool ok = f && (f.write(imgUp, IMG_BYTES) == IMG_BYTES);
+  if (f) f.close();
+  if (!ok) {
+    pageMsg = "写入 Flash 失败（LittleFS 没挂上？）";
+    redirectHome();
+    return;
+  }
+  loadImage(slot);
+  setMode(MODE_IMG);
+  pageMsg = "图片已存到第 " + String(slot + 1) + " 张，已切到图片模式";
+  redirectHome();
+}
+
+void handleImgDel() {
+  int i = server.arg("i").toInt();
+  if (i >= 0 && i < IMG_SLOTS) {
+    char path[16];
+    imgPath(path, sizeof(path), i);
+    LittleFS.remove(path);
+    if (imgIdx == i) { imgIdx = -1; imgDirty = true; }
+    pageMsg = "已删除第 " + String(i + 1) + " 张";
+  }
+  redirectHome();
+}
+
 void handleStatus() {
   String j = "{\"ip\":\"" + WiFi.localIP().toString() + "\",";
   j += "\"rssi\":" + String(WiFi.RSSI()) + ",";
@@ -848,6 +1141,10 @@ void setupWeb() {
   server.on("/del", handleDelMaxim);
   server.on("/reset", handleResetMaxims);
   server.on("/next", handleNextMaxim);
+  server.on("/mode", handleMode);
+  server.on("/text", HTTP_POST, handleText);
+  server.on("/img", HTTP_POST, handleImgDone, handleImgData);
+  server.on("/imgdel", handleImgDel);
   server.on("/status", handleStatus);
   server.begin();
 }
@@ -868,6 +1165,8 @@ void setup() {
   Serial.begin(115200);
   loadCfg();
   loadMaxims();
+  if (!LittleFS.begin(true)) Serial.println("[FS] LittleFS 挂载失败，图片功能不可用");
+  if (imgIdx >= 0) loadImage(imgIdx);
   setupHUB75();
 
   maximIdx    = maximTotal ? esp_random() % maximTotal : 0;   // 每次上电随机一句
@@ -897,6 +1196,10 @@ void setup() {
 
 void loop() {
   server.handleClient();
+
+  // 字幕 / 图片模式：不依赖网络，自己跑自己的
+  if (dispMode == MODE_TEXT) { drawMarquee(); delay(10); return; }
+  if (dispMode == MODE_IMG)  { drawImage();   delay(20); return; }
 
   static uint8_t  lastSec   = 255;
   static uint32_t lastRetry = 0;
