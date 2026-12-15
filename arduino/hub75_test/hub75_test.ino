@@ -5,23 +5,26 @@
 
 #include <ESP32-HUB75-MatrixPanel-I2S-DMA.h>
 
-// ============ ① 屏参 ============
+// ============ 1. 屏参 ============
 #define PANEL_W 128
 #define PANEL_H 64
-#define P_E     18          // 1/32 扫描必须接 E
+#define P_E     18          // 1/32 扫描必须接 E，不接会全黑或只亮一半
 #define CHAIN_LEN 1
 
-// 显存：8bit=64KB，6bit=48KB，4bit=32KB。begin() 失败就往下调
+// 显存：8bit=64KB，6bit=48KB，4bit=32KB。begin() 失败就依次往下调
 #define COLOR_DEPTH 8
 
-// ============ ② 驱动芯片 ============
+// 刷新时钟：HZ_8M / HZ_10M / HZ_15M / HZ_16M / HZ_20M（必须带类名前缀）
+#define I2S_CLK HUB75_I2S_CFG::HZ_20M
+
+// ============ 2. 驱动芯片：P2.5 多为 FM6126A 或 ICN2038S ============
 // #define PANEL_DRIVER_CHIP HUB75_I2S_CFG::FM6126A
 // #define PANEL_DRIVER_CHIP HUB75_I2S_CFG::ICN2038S
 
-// ============ ③ 时钟相位 ============
+// ============ 3. 时钟相位：少数模组需要反过来 ============
 #define CLK_PHASE true
 
-// ============ ④ 引脚：必须按表重接 ============
+// ============ 4. 引脚：S3 的接法不能照搬 ============
 #define P_R1  25
 #define P_G1  26
 #define P_B1  27
@@ -58,8 +61,9 @@ void setup() {
   cfg.gpio.d   = P_D;   cfg.gpio.e   = P_E;
   cfg.gpio.clk = P_CLK; cfg.gpio.lat = P_LAT; cfg.gpio.oe = P_OE;
 
-  cfg.double_buff = false;
+  cfg.double_buff = false;      // 经典 ESP32 内存紧，先单缓冲
   cfg.clkphase    = CLK_PHASE;
+  cfg.i2sspeed    = I2S_CLK;    // 默认 10M，闪就往上升
   cfg.setPixelColorDepthBits(COLOR_DEPTH);
 
 #ifdef PANEL_DRIVER_CHIP
