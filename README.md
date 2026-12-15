@@ -20,19 +20,46 @@
 | 天气 `阴 -4°` | y=32，右侧 x=88 起 | 天气字青色 + 温度白色 8px，30 分钟刷一次 |
 | 中文格言 | y=48，16×16 点阵 | 白字居中，最多 8 字（128px） |
 
-四行各 16px，正好占满 64px。WiFi 图标已去掉，秒进度条也已去掉（时间本身带秒），空出来的空间给了天气。
+四行各 16px，正好占满 64px。秒进度条已整条去掉（时间本身带秒），空出来的第三行右侧给了天气。
 
 ## 中文与农历
 
 - 字库是 **16×16 二值点阵**（GNU Unifont 渲染，本身就是 16×16 设计，比 12×12 清楚得多）
-- 当前 92 个字（含 周一～周日、年月日、农历月名、晴云阴雾雨雪雷）、16 句格言，占 Flash 约 **3.1 KB**，不占 RAM
-- 上电随机一句，之后每 **5 分钟**自动换；手机打开配置页点「换一句格言」也能立刻换
+- 字库有两档，`__has_include` 自动挑：
+  - `cn_font_full.h`（完整）：GB2312 一级常用汉字 3755 + 常用标点，共 **3775 字**，Flash 约 **125 KB**，随便写格言基本不会缺字
+  - `cn_font16.h`（精简，仓库默认）：内置格言 + 界面用字，**92 字**，Flash 约 **3 KB**，编译快、适合先点屏
+- 两份都是按码位升序排列，固件里用**二分查找**，取字几十纳秒，不占 RAM
+- 完整字库源码 554 KB，仓库里不放；`python3 tools/gen_cn_font.py` 会同时生成两份，下载对应文件丢进 `arduino/pixel_clock/` 重新编译即可切换
+- 内置 16 句格言，上电随机一句，之后每 **5 分钟**自动换；网页上点「马上换一句」也能立刻换
+- 自己写的格言**在网页里上传**（见下节），不用重新编译
 - 星期用汉字「周一～周日」，同样走这套 16×16 字库
-- 加词只改 `tools/maxims.txt`（一行一句，最多 8 字）；界面要单独显示、格言里没有的字，加到 `tools/extra_chars.txt`，然后跑：
+- 要改内置词库就改 `tools/maxims.txt`（一行一句，最多 8 字）；界面要单独显示、词库里没有的字加到 `tools/extra_chars.txt`，然后跑：
 
 ```bash
-python3 tools/gen_cn_font.py     # 重新生成 arduino/pixel_clock/cn_font16.h
+python3 tools/gen_cn_font.py     # 重新生成 cn_font16.h（精简）和 cn_font_full.h（完整）
 ```
+
+## 手机网页（配网 / 调亮度 / 传格言）
+
+页面是手机优先的单列布局：暗色底、卡片分组、按钮 44px 以上、输入框 16px（iOS 不会自动放大），宽度 ≥620px 时居中限宽 560px，平板/电脑看也不散。
+
+| 地址 | 作用 |
+|---|---|
+| `/` | 状态（IP、信号、亮度、天气、正在显示、格言数量）+ 格言管理 + 网络设置 |
+| `/save` | POST 保存 WiFi / 亮度（只改亮度不重启，改 WiFi 才重启） |
+| `/maxims` | POST 一行一句保存自定义格言（文本框） |
+| `/upload` | POST multipart 上传 `.txt`（UTF-8，一行一句） |
+| `/del?i=n` | 删掉第 n 句自定义格言 |
+| `/reset` | 清空自定义，只播内置 |
+| `/next` | 立刻换一句 |
+| `/status` | JSON：ip / rssi / bright / maxim / custom / weather / heap |
+
+格言规则：
+
+- 最多 **24 句**自定义，一句最多 **8 个汉字**（128px 屏宽 / 16px 字宽）
+- 存进 NVS（`cfg` 命名空间的 `maxim` 键），**掉电不丢**，升级固件也不丢
+- 自定义的排在前面、内置 16 句接在后面，一起轮播
+- 字库里没有的生僻字**自动跳过**，网页顶部会列出跳过了哪些字；超 8 字的部分截掉
 
 ## 天气怎么做
 
@@ -67,7 +94,8 @@ pip install lunardate && python3 tools/gen_lunar_table.py
 - **单缓冲 + 差异重绘**：128×64 双缓冲要 128KB 内部 RAM，这块板分不到；改为只重绘变化的字符（带背景色覆盖），既省内存又不闪
 - **I2S 时钟 20MHz**：默认 10MHz 时帧率只有 300Hz 左右，半屏会闪
 - **先初始化屏再启动 WiFi**：WiFi 占 50–60KB 内部 RAM，顺序反了显存容易分配失败
-- **中文字模放 Flash**：`const` 数组由编译器放 flash，运行时只读，512KB 内部 RAM 只留给显存和 WiFi
+- **中文字模放 Flash**：`const` 数组由编译器放 flash，运行时只读，512KB 内部 RAM 只留给显存和 WiFi；3775 字占 125KB，3MB APP 分区毫无压力
+- **自定义格言用 NVS**：NVS 里只存一行一句的纯文本（几十到几百字节），字模不用重编，改字只调 `gen_cn_font.py`
 
 ## 硬件
 
@@ -110,13 +138,14 @@ pip install lunardate && python3 tools/gen_lunar_table.py
 
 | 文件 | 用途 |
 |---|---|
-| `arduino/pixel_clock/pixel_clock.ino` | 主程序：时钟 + 配网 + 公历/农历/星期 + 天气 + 中文格言 |
-| `arduino/pixel_clock/cn_font16.h` | 自动生成的中文字模 + 格言表（别手改） |
+| `arduino/pixel_clock/pixel_clock.ino` | 主程序：时钟 + 配网 + 公历/农历/星期 + 天气 + 中文格言 + 网页上传格言 |
+| `arduino/pixel_clock/cn_font16.h` | 自动生成的精简字模（92 字）+ 内置格言（别手改） |
+| `arduino/pixel_clock/cn_font_full.h` | 自动生成的完整字模（3775 字，125KB Flash）；源码 554KB 不进仓库，按需生成或下载 |
 | `arduino/pixel_clock/lunar_table.h` | 自动生成的农历表（23 年，115 字节） |
 | `arduino/hub75_test/hub75_test.ino` | 点屏自检，不连 WiFi，串口打印 `begin()` 与 free heap |
 | `tools/maxims.txt` | 格言词库，一行一句 |
 | `tools/extra_chars.txt` | 额外字库（周一～周日、年月日、农历月名等界面专用字） |
-| `tools/gen_cn_font.py` | 词库 → 16×16 点阵头文件 |
+| `tools/gen_cn_font.py` | GB2312 一级字 + 词库 → 16×16 点阵头文件 |
 | `tools/gen_lunar_table.py` | 农历表生成器（需 lunardate） |
 | `TROUBLESHOOTING.md` | 黑屏 / 闪屏排查清单 |
 
@@ -126,7 +155,8 @@ pip install lunardate && python3 tools/gen_lunar_table.py
 2. 手机连 `PixelClock-Setup`，浏览器打开 `192.168.4.1`
 3. 填 2.4G WiFi 名称和密码，保存后自动重启
 4. 连上后屏上先显示 3 秒本机 IP，再进入时钟
-5. 之后访问 `http://<IP>/` 调亮度（即时生效）、看当前天气、点「换一句格言」，`/status` 看 IP、信号、内存、天气、格言
+5. 之后手机/电脑访问 `http://<IP>/`：看状态、调亮度（即时生效）、在文本框里一行一句写自己的格言（或直接上传 txt 文件）、点「马上换一句」
+6. 格言存在板子的 NVS 里，断电、换网都还在；想回到内置 16 句就点「清空自定义」
 
 ## 可调参数（sketch 顶部）
 
@@ -134,6 +164,7 @@ pip install lunardate && python3 tools/gen_lunar_table.py
 #define COLOR_DEPTH 8                    // 8bit=64KB 显存；失败或紧张降到 6 / 4
 #define I2S_CLK HUB75_I2S_CFG::HZ_20M    // 花屏时逐级降到 16M / 15M / 10M
 #define MAXIM_PERIOD_MS (5UL*60UL*1000UL) // 格言多久换一句
+#define MAX_CUSTOM  24                   // 自定义格言最多存几句（每句 25 字节 RAM）
 ```
 
 驱动芯片不是通用移位寄存器（FM6126A / ICN2038S）时，打开 `cfg.driver` 那行注释。
