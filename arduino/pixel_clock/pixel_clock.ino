@@ -1,8 +1,20 @@
 /**
  * 像素时钟 - ESP32-D0WD-V3 (4MB Flash, 无 PSRAM) - Arduino IDE 版
  *
- * 开发板设置：ESP32 Dev Module / 4MB / Huge APP (3MB No OTA) / PSRAM Disabled / DIO
- * 库：Adafruit GFX Library + ESP32 HUB75 LED MATRIX PANEL DMA Display
+ * 开发板设置（Tools 菜单）：
+ *   开发板        : ESP32 Dev Module
+ *   Flash Size    : 4MB (32Mb)
+ *   Partition     : Huge APP (3MB No OTA/1MB SPIFFS)   <-- 无 OTA 方案，直接用
+ *   PSRAM         : Disabled
+ *   Flash Mode    : DIO（QIO 起不来就改 DIO，稳定优先）
+ *   CPU Frequency : 240MHz
+ *   Upload Speed  : 921600
+ *
+ * 需要安装的库（库管理器搜索安装）：
+ *   1. Adafruit GFX Library（会连带装 Adafruit BusIO）
+ *   2. ESP32 HUB75 LED MATRIX PANEL DMA Display（作者 mrcodetastic）
+ *
+ * 功能：NTP 校时 + 点阵 HH:MM:SS + Web 配网/调亮度，无 OTA、无 GIF
  */
 
 #include <WiFi.h>
@@ -12,9 +24,17 @@
 #include <ESP32-HUB75-MatrixPanel-I2S-DMA.h>
 
 // ===================== 屏参 =====================
-#define PANEL_W   128     // P3 64x32 就改 64 / 32
+#define PANEL_W   128     // P2.5 128x64：1/32 扫描
 #define PANEL_H   64
-#define CHAIN_LEN 1
+#define CHAIN_LEN 1       // 横向串联数量
+
+// 色深决定显存：128x64 时 8bit=64KB，6bit=48KB，4bit=32KB
+// begin() 失败或 free heap 不足就依次降到 6、4
+#define COLOR_DEPTH 8
+
+// I2S 刷新时钟：越高刷新越快、越不容易闪；太高（配长排线）会花屏
+// 可选 HZ_8M / HZ_10M / HZ_15M / HZ_16M / HZ_20M（必须带类名前缀）
+#define I2S_CLK HUB75_I2S_CFG::HZ_20M
 
 // ===================== 时间 =====================
 #define TZ_OFFSET (8 * 3600)
@@ -23,7 +43,7 @@
 
 // ===================== HUB75 引脚（按本板可用引脚分配）=====================
 // 本板无 GPIO16/17；空闲脚只有 2 / 5 / 12 / 14 / 15 / 34 / 35
-// 禁用：GPIO6-11(Flash) / GPIO34,35(仅输入) / GPIO12,15(strapping)
+// 禁用：GPIO6-11(Flash) / GPIO34,35(仅输入不能做输出) / GPIO12,15(strapping，尽量不用)
 #define P_R1  25
 #define P_G1  26
 #define P_B1  27
@@ -46,6 +66,7 @@ MatrixPanel_I2S_DMA *dma = nullptr;
 String ssid, pass;
 uint8_t brightness = 60;
 
+// ===================== 配置读写 =====================
 void loadCfg() {
   prefs.begin("cfg", true);
   ssid = prefs.getString("ssid", "");
@@ -62,26 +83,171 @@ void saveCfg(const String &s, const String &p, uint8_t b) {
   prefs.end();
 }
 
+// ===================== 显示 =====================
+// AP 配网模式：把 SSID 和 IP 直接打在屏上，不用记地址
+void showApInfo() {
+  dma->clearScreen();
+  dma->setTextColor(dma->color565(0, 160, 255));
+  dma->setTextSize(1);
+  dma->setCursor(2, 4);
+  dma->print("WiFi Setup");
+
+  dma->setTextColor(dma->color565(255, 255, 255));
+  dma->setCursor(2, 20);
+  dma->print("PixelClock-Setup");
+
+  dma->setTextColor(dma->color565(0, 255, 0));
+  dma->setCursor(2, 40);
+  dma->print("192.168.4.1");
+}
+
+// 已配过 WiFi 但连不上时显示
 void showNoWifi() {
   dma->clearScreen();
   dma->setTextColor(dma->color565(255, 0, 0));
-  dma->setTextSize(1);
-  dma->setCursor(4, 28);
+  dma->setTextSize(2);
+  dma->setCursor(4, 8);
   dma->print("NO WIFI");
+  dma->setTextColor(dma->color565(255, 255, 0));
+  dma->setTextSize(1);
+  dma->setCursor(4, 36);
+  dma->print(ssid.substring(0, 18));
+  dma->setCursor(4, 50);
+  dma->print("retrying...");
+}
+
+// 开机先显示 3 秒本机 IP，方便以后找配置页
+void showIp() {
+  dma->clearScreen();
+  dma->setTextColor(dma->color565(0, 160, 255));
+  dma->setTextSize(1);
+  dma->setCursor(2, 12);
+  dma->print("IP address:");
+  dma->setTextColor(dma->color565(255, 255, 255));
+  dma->setTextSize(2);
+  dma->setCursor(2, 30);
+  dma->print(WiFi.localIP().toString());
+}
+
+// ===== 界面布局（128x64）=====
+//  y=0..8   日期 2026-12-15 + 星期 MON + WiFi 图标
+//  y=20..36 大字时间 HH:MM:SS（字号 2）
+//  y=56..62 秒进度条
+#define CLOCK_X   16      // (128 - 8字*12px) / 2
+#define CLOCK_Y   20
+#define CHAR_W    12      // 字号 2：6px 字宽 × 2
+#define CLOCK_LEN 8
+
+#define DATE_X    1
+#define DATE_Y    1
+#define WK_X      68
+#define ICON_X    110
+#define ICON_Y    0
+#define BAR_Y     56
+#define BAR_H     6
+
+// ===== 差异重绘缓存：每个元素只在内容变化时才动 =====
+char lastChars[CLOCK_LEN + 1] = {0};
+char lastDate[11]             = {0};
+char lastWk[4]                = {0};
+int  lastBarW                 = -1;
+int8_t lastWifi               = -1;   // -1 未画过, 0 断开, 1 已连
+
+void resetClockCache() {
+  memset(lastChars, 0, sizeof(lastChars));
+  memset(lastDate, 0, sizeof(lastDate));
+  memset(lastWk, 0, sizeof(lastWk));
+  lastBarW  = -1;
+  lastWifi  = -1;
+}
+
+// WiFi 图标：中间一个点 + 三段弧，16x12；只在连接状态变化时重画
+void drawWifiIcon(int x, int y, bool on) {
+  int8_t st = on ? 1 : 0;
+  if (st == lastWifi) return;
+  lastWifi = st;
+
+  dma->fillRect(x, y, 16, 12, dma->color565(0, 0, 0));
+  if (!on) return;
+
+  uint16_t c = dma->color565(0, 200, 255);
+  dma->fillRect(x + 7, y + 9, 2, 2, c);           // 圆点
+  for (int r = 4; r <= 10; r += 3) {              // 三段弧
+    for (int deg = 45; deg <= 135; deg += 5) {
+      float rad = deg * PI / 180.0f;
+      int px = x + 8 - (int)(cosf(rad) * r);
+      int py = y + 11 - (int)(sinf(rad) * r);
+      dma->drawPixel(px, py, c);
+    }
+  }
+}
+
+void drawDateLine(struct tm &t) {
+  char dbuf[11];
+  char wbuf[5];
+  strftime(dbuf, sizeof(dbuf), "%Y-%m-%d", &t);
+  strftime(wbuf, sizeof(wbuf), "%a", &t);         // Mon / Tue ...
+  for (uint8_t i = 0; wbuf[i]; i++) {             // 转大写
+    if (wbuf[i] >= 'a' && wbuf[i] <= 'z') wbuf[i] -= 32;
+  }
+
+  dma->setTextSize(1);
+  dma->setTextColor(dma->color565(120, 200, 255), dma->color565(0, 0, 0));
+
+  if (strcmp(dbuf, lastDate) != 0) {              // 只在跨天时重画
+    dma->setCursor(DATE_X, DATE_Y);
+    dma->print(dbuf);
+    strcpy(lastDate, dbuf);
+  }
+  if (strcmp(wbuf, lastWk) != 0) {
+    dma->setTextColor(dma->color565(255, 180, 0), dma->color565(0, 0, 0));
+    dma->setCursor(WK_X, DATE_Y);
+    dma->print(wbuf);
+    strcpy(lastWk, wbuf);
+  }
+}
+
+void drawSecondsBar(struct tm &t) {
+  int w = t.tm_sec * 2 + 2;                       // 0..60 秒 -> 2..122 像素
+  if (w == lastBarW) return;
+
+  uint16_t on  = dma->color565(0, 150, 60);
+  uint16_t off = dma->color565(0, 0, 0);
+
+  if (lastBarW < 0) {                             // 首次整条铺底
+    dma->fillRect(0, BAR_Y, 128, BAR_H, on);
+    lastBarW = 128;
+  }
+  if (w > lastBarW) dma->fillRect(lastBarW, BAR_Y, w - lastBarW, BAR_H, on);
+  else              dma->fillRect(w, BAR_Y, lastBarW - w, BAR_H, off);
+  lastBarW = w;
 }
 
 void drawClock() {
   time_t now = time(nullptr);
   struct tm t;
   localtime_r(&now, &t);
-  char buf[12];
-  strftime(buf, sizeof(buf), "%H:%M:%S", &t);
 
-  dma->clearScreen();
-  dma->setTextColor(dma->color565(0, 255, 0));
+  // 1. 大字时间：只覆盖变化的那几位
+  char buf[CLOCK_LEN + 1];
+  strftime(buf, sizeof(buf), "%H:%M:%S", &t);
   dma->setTextSize(2);
-  dma->setCursor(8, 24);
-  dma->print(buf);
+  dma->setTextColor(dma->color565(0, 255, 0), dma->color565(0, 0, 0));
+  for (uint8_t i = 0; i < CLOCK_LEN; i++) {
+    if (buf[i] == lastChars[i]) continue;
+    dma->setCursor(CLOCK_X + i * CHAR_W, CLOCK_Y);
+    dma->print(buf[i]);
+    lastChars[i] = buf[i];
+  }
+
+  // 2. 日期 + 星期（跨天才重画）
+  drawDateLine(t);
+
+  // 3. 秒进度条（每次只改差值那几列）
+  drawSecondsBar(t);
+
+  // 4. WiFi 图标（状态变化才重画）
+  drawWifiIcon(ICON_X, ICON_Y, WiFi.status() == WL_CONNECTED);
 }
 
 void setupHUB75() {
@@ -92,13 +258,16 @@ void setupHUB75() {
   cfg.gpio.d   = P_D;   cfg.gpio.e   = P_E;
   cfg.gpio.clk = P_CLK; cfg.gpio.lat = P_LAT; cfg.gpio.oe = P_OE;
 
-  // 128x64 双缓冲要 128KB 内部 RAM，普通 ESP32 分不到，默认关
-  cfg.double_buff    = false;
-  cfg.latch_blanking = 2;
+  cfg.double_buff    = false;  // 双缓冲吃双倍内部 RAM，经典 ESP32 先关掉
+  cfg.clkphase       = true;   // 少数模组需要改 false
+  cfg.i2sspeed       = I2S_CLK;   // 默认只有 10M，半屏闪烁时往上提
+  cfg.setPixelColorDepthBits(COLOR_DEPTH);
+  // latch_blanking 保持默认（0 = 按时钟自动算），手动设小了会花屏
   // cfg.driver = HUB75_I2S_CFG::FM6126A;
 
   dma = new MatrixPanel_I2S_DMA(cfg);
   if (!dma->begin()) {
+    // 屏不会亮，串口能直接看到原因（多为显存不足或引脚被占）
     Serial.println("[HUB75] begin() 失败：显存不足或引脚冲突");
   } else {
     Serial.printf("[HUB75] 初始化成功，free heap = %d\n", ESP.getFreeHeap());
@@ -107,6 +276,7 @@ void setupHUB75() {
   dma->clearScreen();
 }
 
+// ===================== Web =====================
 void handleRoot() {
   String h;
   h.reserve(1200);
@@ -131,10 +301,22 @@ void handleSave() {
   if (b < 0)   b = 0;
   if (b > 255) b = 255;
 
+  // 只有 WiFi 信息变了才需要重启，改亮度直接生效
+  bool credChanged = (s != ssid) || (p.length() && p != pass);
+
   saveCfg(s, p.length() ? p : pass, (uint8_t)b);
-  server.send(200, "text/plain; charset=utf-8", "已保存，正在重启");
-  delay(600);
-  ESP.restart();
+  ssid       = s;
+  if (p.length()) pass = p;
+  brightness = (uint8_t)b;
+  dma->setBrightness8(brightness);
+
+  if (credChanged) {
+    server.send(200, "text/plain; charset=utf-8", "WiFi 已保存，正在重启连接");
+    delay(600);
+    ESP.restart();
+  } else {
+    server.send(200, "text/plain; charset=utf-8", "亮度已更新，无需重启");
+  }
 }
 
 void handleStatus() {
@@ -152,6 +334,7 @@ void setupWeb() {
   server.begin();
 }
 
+// ===================== WiFi =====================
 bool wifiConnect(uint8_t tries) {
   if (!ssid.length()) return false;
   WiFi.mode(WIFI_STA);
@@ -162,22 +345,30 @@ bool wifiConnect(uint8_t tries) {
   return WiFi.status() == WL_CONNECTED;
 }
 
+// ===================== 入口 =====================
 void setup() {
   Serial.begin(115200);
   loadCfg();
   setupHUB75();
 
   if (!wifiConnect(30)) {
+    // 没有配置，或配置了但连不上：进 AP 配网模式，屏上直接把地址打出来
     Serial.println("WiFi 未连接，进入 AP 配网");
-    showNoWifi();
     WiFi.mode(WIFI_AP);
     WiFi.softAP("PixelClock-Setup");
+    showApInfo();
+    Serial.printf("AP SSID = PixelClock-Setup, 打开 http://%s\n",
+                  WiFi.softAPIP().toString().c_str());
     setupWeb();
     return;
   }
 
   Serial.print("IP: ");
   Serial.println(WiFi.localIP());
+  showIp();          // 屏上显示 3 秒 IP，方便回头找配置页
+  delay(3000);
+  dma->clearScreen();
+  resetClockCache(); // 从 IP 画面切回时钟，下一帧全画
   configTime(TZ_OFFSET, 0, NTP1, NTP2);
   setupWeb();
 }
@@ -190,7 +381,7 @@ void loop() {
 
   if (WiFi.status() == WL_CONNECTED) {
     time_t now = time(nullptr);
-    if (now > 1600000000) {
+    if (now > 1600000000) {          // 时间已同步
       struct tm t;
       localtime_r(&now, &t);
       if (t.tm_sec != lastSec) {
@@ -201,6 +392,8 @@ void loop() {
   } else if (millis() - lastRetry > 10000) {
     lastRetry = millis();
     if (wifiConnect(4)) {
+      dma->clearScreen();
+      resetClockCache();
       configTime(TZ_OFFSET, 0, NTP1, NTP2);
     } else {
       showNoWifi();
