@@ -1,0 +1,7 @@
+# 4MB Flash / 无 OTA 分区表
+# factory 3.4MB  +  littlefs 512KB，无 ota_0 / ota_1
+# Name,   Type, SubType, Offset,  Size, Flags
+nvs,      data, nvs,     0x9000,  0x5000,
+phy_init, data, phy,     0xE000,  0x1000,
+factory,  app,  factory, 0x10000, 0x370000,
+littlefs, data, littlefs,0x380000,0x80000,
