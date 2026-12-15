@@ -1,19 +1,26 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-从 maxims.txt 生成 16x16 中文点阵 + 格言表，输出到 arduino/pixel_clock/cn_font16.h
+生成 16x16 中文点阵头文件，输出两个：
+
+  arduino/pixel_clock/cn_font16.h      精简字库：内置格言用字 + 界面专用字（约 90 字，14KB）
+  arduino/pixel_clock/cn_font_full.h   完整字库：GB2312 一级常用汉字 3755 + 常用标点（约 3775 字，125KB Flash）
+
+固件里用 __has_include 自动挑：放了这个完整字库就用完整的，没放就用精简的。
+网页上传自定义格言时，字库里没有的字会被跳过并列出。
 
 用法：python3 tools/gen_cn_font.py
-换字库：改 FONT 变量（默认 GNU Unifont，本身就是 16x16 点阵设计，最清晰）
+换字体：改 CANDIDATES（默认 GNU Unifont，本身就是 16x16 点阵设计，最清晰）
 """
-import shutil
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 
 HERE = Path(__file__).resolve().parent
 SRC = HERE / "maxims.txt"
 EXTRA = HERE / "extra_chars.txt"      # 格言用不到、但程序要单独显示的字（如 周一~周日）
-OUT = HERE.parent / "arduino" / "pixel_clock" / "cn_font16.h"
+OUT_DIR = HERE.parent / "arduino" / "pixel_clock"
+OUT_SMALL = OUT_DIR / "cn_font16.h"
+OUT_FULL = OUT_DIR / "cn_font_full.h"
 
 CANDIDATES = [
     "/usr/share/fonts/truetype/unifont/unifont.ttf",
@@ -23,6 +30,21 @@ CANDIDATES = [
 ]
 FONT = next((p for p in CANDIDATES if Path(p).exists()), None)
 THRESHOLD = 110  # 二值化门限：>110 算亮点
+
+# 中文标点：一句格言里常有，16x16 里也能画得开
+PUNCT = "，。、！？；：“”‘’（）《》…—-·"
+
+
+def gb2312_level1():
+    """GB2312 一级常用汉字：0xB0A1 - 0xD7F9，共 3755 个"""
+    out = []
+    for hi in range(0xB0, 0xD8):
+        for lo in range(0xA1, 0xFF):
+            try:
+                out.append(bytes([hi, lo]).decode("gb2312"))
+            except UnicodeDecodeError:
+                continue
+    return out
 
 
 def bitmap(ch, font):
@@ -38,35 +60,11 @@ def bitmap(ch, font):
     return rows
 
 
-def main():
-    if FONT is None:
-        raise SystemExit("找不到中文字体，请设置 CANDIDATES 里的路径")
-
-    maxims = []
-    for line in SRC.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        maxims.append(line)
-
-    chars = []
-    for m in maxims:
-        if len(m) > 8:
-            print(f"[警告] 「{m}」{len(m)} 个字，超过 8 个会被裁掉")
-        for ch in m:
-            if ch not in chars:
-                chars.append(ch)
-
-    # 额外字：格言里没有、但界面要显示的字
-    if EXTRA.exists():
-        for ch in EXTRA.read_text(encoding="utf-8").replace("\n", "").replace("\r", ""):
-            if ch.strip() and ch not in chars:
-                chars.append(ch)
-
-    font = ImageFont.truetype(FONT, 16)
+def emit(out_path, chars, maxims, font, note):
     out = []
     out.append("// 自动生成，别手动改！改 tools/maxims.txt 后跑：python3 tools/gen_cn_font.py")
-    out.append(f"// 字体来源：{Path(FONT).name}  16x16 二值点阵，共 {len(chars)} 个字")
+    out.append(f"// 字体来源：{Path(FONT).name}  16x16 二值点阵")
+    out.append(f"// {note}，共 {len(chars)} 个字，按码位升序（固件里二分查找）")
     out.append("#pragma once")
     out.append("#include <stdint.h>")
     out.append("")
@@ -89,11 +87,44 @@ def main():
     out.append("};")
     out.append("#define CN_MAXIM_COUNT (int)(sizeof(CN_MAXIMS) / sizeof(CN_MAXIMS[0]))")
     out.append("")
+    out_path.write_text("\n".join(out), encoding="utf-8")
+    print(f"  {out_path.name}: {len(chars)} 字 / {len(maxims)} 句格言 / "
+          f"{out_path.stat().st_size / 1024:.0f} KB 源码 / Flash {len(chars) * 34 / 1024:.0f} KB")
 
-    OUT.write_text("\n".join(out), encoding="utf-8")
-    kb = OUT.stat().st_size / 1024
-    print(f"已生成 {OUT.relative_to(HERE.parent)}：{len(chars)} 个字、{len(maxims)} 句格言、{kb:.1f} KB 源码")
-    print(f"点阵占 Flash 约 {len(chars) * 34} 字节")
+
+def main():
+    if FONT is None:
+        raise SystemExit("找不到中文字体，请设置 CANDIDATES 里的路径")
+
+    maxims = []
+    for line in SRC.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        maxims.append(line)
+
+    base = set()
+    for m in maxims:
+        if len(m) > 8:
+            print(f"[警告] 「{m}」{len(m)} 个字，超过 8 个会被裁掉")
+        base |= set(m)
+
+    extra = set()
+    if EXTRA.exists():
+        for ch in EXTRA.read_text(encoding="utf-8").replace("\n", "").replace("\r", ""):
+            if ch.strip():
+                extra.add(ch)
+    base |= extra
+
+    font = ImageFont.truetype(FONT, 16)
+
+    # 1. 精简字库：内置格言 + 界面用字（仓库里默认带这个，编译快）
+    small = sorted(base, key=ord)
+    emit(OUT_SMALL, small, maxims, font, "精简字库（内置格言 + 界面用字）")
+
+    # 2. 完整字库：GB2312 一级常用汉字 + 常用标点 + 上面的字
+    full = sorted(set(gb2312_level1()) | set(PUNCT) | base, key=ord)
+    emit(OUT_FULL, full, maxims, font, "完整字库（GB2312 一级常用汉字 + 常用标点 + 界面用字）")
 
 
 if __name__ == "__main__":
