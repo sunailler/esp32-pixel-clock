@@ -1,20 +1,18 @@
 /**
- * HUB75 点亮自检（P2.5 模组专用） - ESP32-D0WD-V3
- *
- * 这块 P2.5 在 ESP32-S3 上已点亮过，屏和排线是好的，
- * 问题只会在三处：① 引脚是否重接 ② 屏参是否搬对 ③ 经典 ESP32 内存不够
+ * HUB75 点亮自检（P2.5 128x64 1/32 扫描） - ESP32-D0WD-V3
+ * 烧录后开串口 115200，先看 dma->begin() 返回值。
  */
 
 #include <ESP32-HUB75-MatrixPanel-I2S-DMA.h>
 
-// ============ ① 屏参：先试 A，不亮再试 B ============
-// A：64x32，1/16 扫描（P2.5 最常见）
-#define PANEL_W 64
-#define PANEL_H 32
-#define P_E     -1
-
-// B：128x64，1/32 扫描 —— 换成 128 / 64 / 18
+// ============ ① 屏参 ============
+#define PANEL_W 128
+#define PANEL_H 64
+#define P_E     18          // 1/32 扫描必须接 E
 #define CHAIN_LEN 1
+
+// 显存：8bit=64KB，6bit=48KB，4bit=32KB。begin() 失败就往下调
+#define COLOR_DEPTH 8
 
 // ============ ② 驱动芯片 ============
 // #define PANEL_DRIVER_CHIP HUB75_I2S_CFG::FM6126A
@@ -23,7 +21,7 @@
 // ============ ③ 时钟相位 ============
 #define CLK_PHASE true
 
-// ============ ④ 引脚：必须按表重接，S3 的接法不能照搬 ============
+// ============ ④ 引脚：必须按表重接 ============
 #define P_R1  25
 #define P_G1  26
 #define P_B1  27
@@ -45,9 +43,9 @@ void setup() {
   Serial.begin(115200);
   delay(1500);
   Serial.println();
-  Serial.println("==== HUB75 自检（P2.5）====");
+  Serial.println("==== HUB75 自检 P2.5 128x64 ====");
   Serial.printf("屏参: %d x %d, 串联 %d, E=%d\n", PANEL_W, PANEL_H, CHAIN_LEN, P_E);
-  Serial.printf("单缓冲显存约 %d KB\n", (PANEL_W * PANEL_H / 2) * 8 * 2 / 1024);
+  Serial.printf("预计单缓冲显存 %d KB\n", (PANEL_W * PANEL_H / 2) * COLOR_DEPTH * 2 / 1024);
   Serial.printf("接线: R1=%d G1=%d B1=%d R2=%d G2=%d B2=%d\n", P_R1, P_G1, P_B1, P_R2, P_G2, P_B2);
   Serial.printf("      A=%d B=%d C=%d D=%d E=%d CLK=%d LAT=%d OE=%d\n",
                 P_A, P_B, P_C, P_D, P_E, P_CLK, P_LAT, P_OE);
@@ -62,6 +60,7 @@ void setup() {
 
   cfg.double_buff = false;
   cfg.clkphase    = CLK_PHASE;
+  cfg.setPixelColorDepthBits(COLOR_DEPTH);
 
 #ifdef PANEL_DRIVER_CHIP
   cfg.driver = PANEL_DRIVER_CHIP;
