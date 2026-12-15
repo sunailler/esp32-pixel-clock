@@ -2,3 +2,9 @@
 .vscode/
 *.bin
 *.elf
+
+# 完整字库源码 554KB（125KB 点阵），不进仓库；跑 tools/gen_cn_font.py 生成，或从发布页下载
+arduino/pixel_clock/cn_font_full.h
+
+# 效果预览图（自用，不进仓库）
+preview_web_mobile.png
