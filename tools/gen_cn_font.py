@@ -12,6 +12,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 HERE = Path(__file__).resolve().parent
 SRC = HERE / "maxims.txt"
+EXTRA = HERE / "extra_chars.txt"      # 格言用不到、但程序要单独显示的字（如 周一~周日）
 OUT = HERE.parent / "arduino" / "pixel_clock" / "cn_font16.h"
 
 CANDIDATES = [
@@ -54,6 +55,12 @@ def main():
             print(f"[警告] 「{m}」{len(m)} 个字，超过 8 个会被裁掉")
         for ch in m:
             if ch not in chars:
+                chars.append(ch)
+
+    # 额外字：格言里没有、但界面要显示的字
+    if EXTRA.exists():
+        for ch in EXTRA.read_text(encoding="utf-8").replace("\n", "").replace("\r", ""):
+            if ch.strip() and ch not in chars:
                 chars.append(ch)
 
     font = ImageFont.truetype(FONT, 16)
