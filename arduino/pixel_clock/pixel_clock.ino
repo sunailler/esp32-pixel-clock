@@ -1,18 +1,8 @@
 /**
  * 像素时钟 - ESP32-D0WD-V3 (4MB Flash, 无 PSRAM) - Arduino IDE 版
  *
- * 开发板设置（Tools 菜单）：
- *   开发板        : ESP32 Dev Module
- *   Flash Size    : 4MB (32Mb)
- *   Partition     : Huge APP (3MB No OTA/1MB SPIFFS)   <-- 无 OTA，直接用
- *   PSRAM         : Disabled
- *   Flash Mode    : DIO
- *   CPU Frequency : 240MHz
- *   Upload Speed  : 921600
- *
- * 需要安装的库（库管理器搜索安装）：
- *   1. Adafruit GFX Library（会连带装 Adafruit BusIO）
- *   2. ESP32 HUB75 LED MATRIX PANEL DMA Display（作者 mrcodetastic）
+ * 开发板设置：ESP32 Dev Module / 4MB / Huge APP (3MB No OTA) / PSRAM Disabled / DIO
+ * 库：Adafruit GFX Library + ESP32 HUB75 LED MATRIX PANEL DMA Display
  */
 
 #include <WiFi.h>
@@ -102,12 +92,17 @@ void setupHUB75() {
   cfg.gpio.d   = P_D;   cfg.gpio.e   = P_E;
   cfg.gpio.clk = P_CLK; cfg.gpio.lat = P_LAT; cfg.gpio.oe = P_OE;
 
-  cfg.double_buff    = true;   // 内存不够/反复重启就改 false
+  // 128x64 双缓冲要 128KB 内部 RAM，普通 ESP32 分不到，默认关
+  cfg.double_buff    = false;
   cfg.latch_blanking = 2;
   // cfg.driver = HUB75_I2S_CFG::FM6126A;
 
   dma = new MatrixPanel_I2S_DMA(cfg);
-  dma->begin();
+  if (!dma->begin()) {
+    Serial.println("[HUB75] begin() 失败：显存不足或引脚冲突");
+  } else {
+    Serial.printf("[HUB75] 初始化成功，free heap = %d\n", ESP.getFreeHeap());
+  }
   dma->setBrightness8(brightness);
   dma->clearScreen();
 }
