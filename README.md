@@ -39,13 +39,26 @@
 python3 tools/gen_cn_font.py     # 重新生成 cn_font16.h（精简）和 cn_font_full.h（完整）
 ```
 
-## 手机网页（配网 / 调亮度 / 传格言）
+## 三种显示模式（手机切换，改完不用重烧）
+
+| 模式 | 屏上内容 | 内容存哪 |
+|---|---|---|
+| 时钟 | 年月日 + 星期 + 居中大字时间 + 农历 + 天气 + 格言 | NVS / 内置 |
+| 滚动字幕 | 手机上随便写一段话，16px 汉字满屏从右往左滚 | NVS（`marq` 键，最多 120 字） |
+| 图片 / 二维码 | 手机选图 → 网页用 canvas 压成 128×64 单色 → 上传显示 | LittleFS（`/img0.bin`~`/img7.bin`，每张 1KB，可存 8 张） |
+
+- 图片转换在**手机浏览器里完成**（Floyd–Steinberg 抖动），传给板子的就是 1024 字节原始位图（1bpp，每行 16 字节，高位在左，1=亮），板子只管原样显示，不解析 PNG/JPEG。
+- 板子能跑的是**位图**，不是浏览器：128×64 单色屏放不下一个可读的网页，截图只会糊成一片。要长期挂在屏上的，建议做成大字海报 / 二维码 / 招牌图，128×64 这个尺寸最合适。
+- 做二维码时把码放大到**至少 2 像素 1 个模块**（也就是整码不超过 32×32 模块，内容短、用短链），太密了手机扫不出来；留 2 个模块的静区就够，白区是亮的、黑模块不亮，极性是对的。
+- 三种模式都**断电保留**，开机直接回到上次那个。
+
+## 手机网页（配网 / 调亮度 / 传格言 / 切模式）
 
 页面是手机优先的单列布局：暗色底、卡片分组、按钮 44px 以上、输入框 16px（iOS 不会自动放大），宽度 ≥620px 时居中限宽 560px，平板/电脑看也不散。
 
 | 地址 | 作用 |
 |---|---|
-| `/` | 状态（IP、信号、亮度、天气、正在显示、格言数量）+ 格言管理 + 网络设置 |
+| `/` | 状态（IP、信号、亮度、天气、正在显示、格言数量）+ 显示模式 + 格言管理 + 字幕 + 图片 + 网络设置 |
 | `/save` | POST 保存 WiFi / 亮度（只改亮度不重启，改 WiFi 才重启） |
 | `/maxims` | POST 一行一句保存自定义格言（文本框） |
 | `/upload` | POST multipart 上传 `.txt`（UTF-8，一行一句） |
@@ -53,6 +66,10 @@ python3 tools/gen_cn_font.py     # 重新生成 cn_font16.h（精简）和 cn_fo
 | `/reset` | 清空自定义，只播内置 |
 | `/next` | 立刻换一句 |
 | `/status` | JSON：ip / rssi / bright / maxim / custom / weather / heap |
+| `/mode?m=0\|1\|2` | 切显示模式：0 时钟 / 1 字幕 / 2 图片（`&i=n` 顺带选第 n 张图） |
+| `/text` | POST 保存滚动字幕（只留字库里有的字，最多 120 字） |
+| `/img` | POST multipart 上传 1024 字节 1bpp 位图，自动挑空槽存下并切到图片模式 |
+| `/imgdel?i=n` | 删掉第 n 张图 |
 
 格言规则：
 
@@ -96,6 +113,7 @@ pip install lunardate && python3 tools/gen_lunar_table.py
 - **先初始化屏再启动 WiFi**：WiFi 占 50–60KB 内部 RAM，顺序反了显存容易分配失败
 - **中文字模放 Flash**：`const` 数组由编译器放 flash，运行时只读，512KB 内部 RAM 只留给显存和 WiFi；3775 字占 125KB，3MB APP 分区毫无压力
 - **自定义格言用 NVS**：NVS 里只存一行一句的纯文本（几十到几百字节），字模不用重编，改字只调 `gen_cn_font.py`
+- **字幕 / 图片走「内容 + 位图」而非渲染网页**：ESP32 不能栅格化 HTML，字幕存 NVS 文本、图片存 LittleFS 的 1024 字节位图，手机浏览器只负责把图压成位图，板子只管逐点输出
 
 ## 硬件
 
@@ -138,7 +156,7 @@ pip install lunardate && python3 tools/gen_lunar_table.py
 
 | 文件 | 用途 |
 |---|---|
-| `arduino/pixel_clock/pixel_clock.ino` | 主程序：时钟 + 配网 + 公历/农历/星期 + 天气 + 中文格言 + 网页上传格言 |
+| `arduino/pixel_clock/pixel_clock.ino` | 主程序：时钟 + 配网 + 公历/农历/星期 + 天气 + 中文格言 + 网页上传格言 + 字幕/图片两种免烧录模式 |
 | `arduino/pixel_clock/cn_font16.h` | 自动生成的精简字模（92 字）+ 内置格言（别手改） |
 | `arduino/pixel_clock/cn_font_full.h` | 自动生成的完整字模（3775 字，125KB Flash）；源码 554KB 不进仓库，按需生成或下载 |
 | `arduino/pixel_clock/lunar_table.h` | 自动生成的农历表（23 年，115 字节） |
@@ -157,6 +175,7 @@ pip install lunardate && python3 tools/gen_lunar_table.py
 4. 连上后屏上先显示 3 秒本机 IP，再进入时钟
 5. 之后手机/电脑访问 `http://<IP>/`：看状态、调亮度（即时生效）、在文本框里一行一句写自己的格言（或直接上传 txt 文件）、点「马上换一句」
 6. 格言存在板子的 NVS 里，断电、换网都还在；想回到内置 16 句就点「清空自定义」
+7. 想换屏上显示什么：点「显示模式」里的**时钟 / 滚动字幕 / 图片**；字幕直接写、图片直接选一张图，点上传就上屏，**全程不用再烧录**
 
 ## 可调参数（sketch 顶部）
 
@@ -165,6 +184,8 @@ pip install lunardate && python3 tools/gen_lunar_table.py
 #define I2S_CLK HUB75_I2S_CFG::HZ_20M    // 花屏时逐级降到 16M / 15M / 10M
 #define MAXIM_PERIOD_MS (5UL*60UL*1000UL) // 格言多久换一句
 #define MAX_CUSTOM  24                   // 自定义格言最多存几句（每句 25 字节 RAM）
+#define MARQ_BYTES 400                   // 滚动字幕缓冲，120 个汉字
+#define IMG_SLOTS  8                     // 存几张图，每张 1KB（LittleFS）
 ```
 
 驱动芯片不是通用移位寄存器（FM6126A / ICN2038S）时，打开 `cfg.driver` 那行注释。
