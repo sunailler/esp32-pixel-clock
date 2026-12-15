@@ -22,6 +22,7 @@
 #include <Preferences.h>
 #include <time.h>
 #include <ESP32-HUB75-MatrixPanel-I2S-DMA.h>
+#include "cn_font16.h"      // 16x16 中文字模 + 格言表，由 tools/gen_cn_font.py 生成
 
 // ===================== 屏参 =====================
 #define PANEL_W   128     // P2.5 128x64：1/32 扫描
@@ -130,11 +131,12 @@ void showIp() {
 }
 
 // ===== 界面布局（128x64）=====
-//  y=0..8   日期 2026-12-15 + 星期 MON + WiFi 图标
-//  y=20..36 大字时间 HH:MM:SS（字号 2）
-//  y=56..62 秒进度条
+//  y=0..11  日期 2026-12-15 + 星期 MON + WiFi 图标
+//  y=12..27 大字时间 HH:MM:SS（字号 2）
+//  y=30..45 中文格言（16x16 点阵，最多 8 字）
+//  y=52..59 秒进度条
 #define CLOCK_X   16      // (128 - 8字*12px) / 2
-#define CLOCK_Y   20
+#define CLOCK_Y   12
 #define CHAR_W    12      // 字号 2：6px 字宽 × 2
 #define CLOCK_LEN 8
 
@@ -143,8 +145,18 @@ void showIp() {
 #define WK_X      68
 #define ICON_X    110
 #define ICON_Y    0
-#define BAR_Y     56
-#define BAR_H     6
+#define MAXIM_Y   30      // 中文格言基线
+#define MAXIM_PX  16      // 每个汉字 16x16
+#define BAR_Y     52
+#define BAR_H     8
+
+// 格言多久换一句
+#define MAXIM_PERIOD_MS (5UL * 60UL * 1000UL)
+
+// ===== 中文格言状态（字模在 cn_font16.h）=====
+uint8_t  maximIdx    = 0;
+bool     maximDirty  = true;
+uint32_t lastMaximMs = 0;
 
 // ===== 差异重绘缓存：每个元素只在内容变化时才动 =====
 char lastChars[CLOCK_LEN + 1] = {0};
@@ -159,6 +171,66 @@ void resetClockCache() {
   memset(lastWk, 0, sizeof(lastWk));
   lastBarW  = -1;
   lastWifi  = -1;
+  maximDirty = true;      // 格言区也重画
+}
+
+// ===== 中文格言（16x16 点阵，字模在 cn_font16.h）=====
+// 从 UTF-8 串里取一个码位
+uint16_t utf8Next(const char **p) {
+  const unsigned char *s = (const unsigned char *)*p;
+  uint16_t cp;
+  uint8_t  n;
+  if (s[0] < 0x80)                { cp = s[0]; n = 1; }
+  else if ((s[0] & 0xE0) == 0xC0) { cp = ((s[0] & 0x1F) << 6) | (s[1] & 0x3F); n = 2; }
+  else if ((s[0] & 0xF0) == 0xE0) { cp = ((s[0] & 0x0F) << 12) | ((s[1] & 0x3F) << 6) | (s[2] & 0x3F); n = 3; }
+  else                            { cp = '?'; n = 1; }
+  *p += n;
+  return cp;
+}
+
+const uint16_t *findGlyph(uint16_t cp) {
+  for (int i = 0; i < CN_FONT_COUNT; i++) {
+    if (CN_FONT[i].cp == cp) return CN_FONT[i].rows;
+  }
+  return nullptr;          // 字库没有这个字，跳过不画
+}
+
+// 居中显示一句中文，最多 8 个字
+void drawCnLine(const char *utf8, int y, uint16_t color) {
+  uint16_t cps[8];
+  uint8_t  n = 0;
+  const char *p = utf8;
+  while (*p && n < 8) cps[n++] = utf8Next(&p);
+  if (!n) return;
+
+  int x0 = (PANEL_W - n * MAXIM_PX) / 2;
+  for (uint8_t i = 0; i < n; i++) {
+    const uint16_t *g = findGlyph(cps[i]);
+    if (!g) continue;
+    for (uint8_t r = 0; r < 16; r++) {
+      uint16_t bits = g[r];
+      if (!bits) continue;
+      for (uint8_t c = 0; c < 16; c++) {
+        if (bits & (0x8000 >> c)) dma->drawPixel(x0 + i * MAXIM_PX + c, y + r, color);
+      }
+    }
+  }
+}
+
+// 随机换一句（不会和当前这句重复）
+void nextMaxim() {
+  if (CN_MAXIM_COUNT > 1) {
+    maximIdx = (maximIdx + 1 + esp_random() % (CN_MAXIM_COUNT - 1)) % CN_MAXIM_COUNT;
+  }
+  maximDirty  = true;
+  lastMaximMs = millis();
+}
+
+void drawMaxim() {
+  if (!maximDirty) return;
+  maximDirty = false;
+  dma->fillRect(0, MAXIM_Y, PANEL_W, 16, dma->color565(0, 0, 0));   // 先清掉上一句
+  drawCnLine(CN_MAXIMS[maximIdx], MAXIM_Y, dma->color565(255, 255, 255));
 }
 
 // WiFi 图标：中间一个点 + 三段弧，16x12；只在连接状态变化时重画
@@ -248,6 +320,9 @@ void drawClock() {
 
   // 4. WiFi 图标（状态变化才重画）
   drawWifiIcon(ICON_X, ICON_Y, WiFi.status() == WL_CONNECTED);
+
+  // 5. 中文格言（换句后才重画）
+  drawMaxim();
 }
 
 void setupHUB75() {
@@ -289,8 +364,11 @@ void handleRoot() {
   h += "WiFi 名称<br><input name='s' style='width:100%' value='" + ssid + "'><br><br>";
   h += "WiFi 密码<br><input name='p' type='password' style='width:100%' placeholder='留空则不改'><br><br>";
   h += "亮度 0-255<br><input name='b' type='number' min='0' max='255' value='" + String(brightness) + "'><br><br>";
-  h += "<button type='submit' style='padding:8px 16px'>保存并重启</button>";
-  h += "</form></body></html>";
+  h += "<button type='submit' style='padding:8px 16px'>保存</button>";
+  h += "</form>";
+  h += "<p style='margin-top:20px'>当前格言：" + String(CN_MAXIMS[maximIdx]) + "</p>";
+  h += "<p><a href='/next' style='display:inline-block;padding:8px 16px;background:#eee;color:#000;text-decoration:none'>换一句格言</a></p>";
+  h += "</body></html>";
   server.send(200, "text/html; charset=utf-8", h);
 }
 
@@ -323,6 +401,7 @@ void handleStatus() {
   String j = "{\"ip\":\"" + WiFi.localIP().toString() + "\",";
   j += "\"rssi\":" + String(WiFi.RSSI()) + ",";
   j += "\"bright\":" + String(brightness) + ",";
+  j += "\"maxim\":\"" + String(CN_MAXIMS[maximIdx]) + "\",";
   j += "\"heap\":" + String(ESP.getFreeHeap()) + "}";
   server.send(200, "application/json", j);
 }
@@ -331,6 +410,11 @@ void setupWeb() {
   server.on("/", handleRoot);
   server.on("/save", HTTP_POST, handleSave);
   server.on("/status", handleStatus);
+  server.on("/next", []() {          // 手机点一下换一句
+    nextMaxim();
+    server.sendHeader("Location", "/");
+    server.send(302, "text/plain", "");
+  });
   server.begin();
 }
 
@@ -350,6 +434,9 @@ void setup() {
   Serial.begin(115200);
   loadCfg();
   setupHUB75();
+
+  maximIdx    = esp_random() % CN_MAXIM_COUNT;   // 每次上电随机一句
+  lastMaximMs = millis();
 
   if (!wifiConnect(30)) {
     // 没有配置，或配置了但连不上：进 AP 配网模式，屏上直接把地址打出来
@@ -378,6 +465,9 @@ void loop() {
 
   static uint8_t  lastSec   = 255;
   static uint32_t lastRetry = 0;
+
+  // 每 5 分钟换一句格言
+  if (millis() - lastMaximMs > MAXIM_PERIOD_MS) nextMaxim();
 
   if (WiFi.status() == WL_CONNECTED) {
     time_t now = time(nullptr);
